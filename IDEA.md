@@ -54,3 +54,6 @@ Also filter out invalid MMSI's (eg 123456789, 987654321, 111111111, 999999999), 
 
 
 Using duckdb's spatial extension, construct vessel tracks for each MMSI, breaking (starting a new track for the MMSI) when the next point is more than >n minutes later or >n meters away. This will provide vessel 'trips'. trip_ID should be a concatenation of MMSI and 'Date time stamp' of the first point in the trip (eg mmsi_yyyymmdd_hhmmss).
+
+# Next:
+
