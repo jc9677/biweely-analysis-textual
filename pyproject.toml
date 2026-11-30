@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vessel-trip-analysis"
+version = "0.1.0"
+description = "Inspect AIS data gaps and build vessel trips."
+requires-python = ">=3.15.2"
+dependencies = [
+    "duckdb>=2.0.0",
+    "textual>=8.2,<9",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=9", "pytest-asyncio>=1"]
+
+[project.scripts]
+vessel-trips = "vessel_trips.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

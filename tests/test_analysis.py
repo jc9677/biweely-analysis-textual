@@ -1,0 +1,129 @@
+import csv
+import json
+from datetime import datetime
+
+import pytest
+
+from vessel_trips.analysis import Analysis, Gap, parse_mmsis
+
+
+HEADER = ["MMSI", "Type of ship", "Latitude (DD.ddd)", "Longitude (DDD.ddd)", "Date time stamp"]
+
+
+def write_csv(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(HEADER)
+        writer.writerows(rows)
+
+
+@pytest.fixture
+def analysis():
+    instance = Analysis()
+    yield instance
+    instance.close()
+
+
+def test_coverage_uses_all_valid_timestamps_across_recursive_files(tmp_path, analysis):
+    write_csv(tmp_path / "nested" / "first.CSV", [
+        ["123456789", "70", 0, 0, "2026-01-01 12:00:30"],
+        ["", "", "", "", "invalid"],
+        ["", "", "", "", "2026-01-01 12:03:00"],
+    ])
+    write_csv(tmp_path / "second.csv", [
+        ["", "", "", "", "2026-01-01 12:03:59"],
+        ["", "", "", "", "2026-01-01 12:04:00"],
+    ])
+    result = analysis.inspect(tmp_path)
+    assert result.first == datetime(2026, 1, 1, 12, 0, 30)
+    assert result.last == datetime(2026, 1, 1, 12, 4)
+    assert result.invalid_timestamps == 1
+    assert result.gaps == [Gap(datetime(2026, 1, 1, 12, 1), datetime(2026, 1, 1, 12, 2), 2)]
+
+
+def test_no_gap_and_no_valid_timestamps(tmp_path, analysis):
+    path = tmp_path / "data.csv"
+    write_csv(path, [["", "", "", "", "2026-01-01 12:00:59"], ["", "", "", "", "2026-01-01 12:01:00"]])
+    assert analysis.inspect(tmp_path).gaps == []
+    write_csv(path, [["", "", "", "", "bad"]])
+    with pytest.raises(ValueError, match="No valid timestamps"):
+        analysis.inspect(tmp_path)
+
+
+def test_export_filters_splits_and_produces_geoparquet(tmp_path, analysis):
+    write_csv(tmp_path / "input.csv", [
+        ["012345678", "31", 0, 0, "2026-01-01 00:00:00"],
+        ["012345678", "31", 0, 0.001, "2026-01-01 01:00:00"],
+        ["012345678", "31", 0, 0.002, "2026-01-01 02:00:01"],
+        ["012345678", "31", 0, 1, "2026-01-01 02:00:01"],
+        ["123456780", "32", 10, 10, "2026-01-01 00:00:00"],
+        ["123456781", "52", 10, 10, "2026-01-01 00:00:00"],
+        ["123456782", "70", 10, 10, "2026-01-01 00:00:00"],
+        ["123456789", "31", 0, 0, "2026-01-01 00:00:00"],
+        ["987654321", "31", 0, 0, "2026-01-01 00:00:00"],
+        ["111111111", "31", 0, 0, "2026-01-01 00:00:00"],
+        ["999999999", "31", 0, 0, "2026-01-01 00:00:00"],
+        ["123456783", "31", 91, 0, "2026-01-01 00:00:00"],
+        ["123456784", "31", 0, 181, "2026-01-01 00:00:00"],
+        ["123456785", "31", "NaN", 0, "2026-01-01 00:00:00"],
+        ["123456786", "31", 0, 0, "not a timestamp"],
+    ])
+    analysis.inspect(tmp_path)
+    output = tmp_path / "trips.parquet"
+    assert analysis.export(output, [], 60, 20000) == 5
+    rows = analysis.connection.execute(
+        "SELECT trip_id, mmsi, point_count, ST_AsText(geometry) FROM read_parquet(?) ORDER BY trip_id",
+        [str(output)],
+    ).fetchall()
+    assert rows == [
+        ("012345678_20260101_000000", "012345678", 2, "LINESTRING (0 0, 0.001 0)"),
+        ("012345678_20260101_020001", "012345678", 1, "POINT (0.002 0)"),
+        ("012345678_20260101_020001_2", "012345678", 1, "POINT (1 0)"),
+        ("123456780_20260101_000000", "123456780", 1, "POINT (10 10)"),
+        ("123456781_20260101_000000", "123456781", 1, "POINT (10 10)"),
+    ]
+    metadata = dict(analysis.connection.execute("SELECT key, value FROM parquet_kv_metadata(?)", [str(output)]).fetchall())
+    geo = json.loads(metadata[b"geo"])
+    assert geo["primary_column"] == "geometry"
+    assert geo["columns"]["geometry"]["encoding"] == "WKB"
+    with pytest.raises(FileExistsError):
+        analysis.export(output, [], 60, 20000)
+
+
+def test_explicit_mmsi_bypasses_ship_type_and_distance_boundary(tmp_path, analysis):
+    write_csv(tmp_path / "input.csv", [
+        ["123456782", "70", 0, 0, "2026-01-01 00:00:00"],
+        ["123456782", "70", 0, 1, "2026-01-01 00:01:00"],
+    ])
+    analysis.inspect(tmp_path)
+    analysis.connection.execute("LOAD spatial; SET geometry_always_xy=true")
+    distance = analysis.connection.execute("SELECT ST_Distance_Spheroid(ST_Point(0,0), ST_Point(1,0))").fetchone()[0]
+    assert analysis.export(tmp_path / "equal.parquet", [123456782], 60, distance) == 1
+    assert analysis.export(tmp_path / "less.parquet", [123456782], 60, distance - 0.001) == 2
+    with pytest.raises(ValueError, match="No valid points"):
+        analysis.export(tmp_path / "none.parquet", [], 60, 20000)
+
+
+def test_validation_and_missing_inputs(tmp_path, analysis):
+    assert parse_mmsis("012345678, 123456780;123456780") == [12345678, 123456780]
+    assert parse_mmsis("") == []
+    with pytest.raises(ValueError, match="nine-digit"):
+        parse_mmsis("123")
+    with pytest.raises(ValueError, match="No CSV"):
+        analysis.inspect(tmp_path)
+    (tmp_path / "bad.csv").write_text("MMSI,Date time stamp\n123456780,2026-01-01\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing required CSV columns"):
+        analysis.inspect(tmp_path)
+    with pytest.raises(ValueError, match="thresholds"):
+        analysis.export(tmp_path / "out.parquet", [], float("nan"), 1)
+
+
+def test_directory_read_errors_are_reported(tmp_path, analysis, monkeypatch):
+    def failing_walk(root, onerror):
+        onerror(PermissionError("Cannot read input directory"))
+        return iter(())
+
+    monkeypatch.setattr("vessel_trips.analysis.os.walk", failing_walk)
+    with pytest.raises(PermissionError, match="Cannot read input directory"):
+        analysis.inspect(tmp_path)

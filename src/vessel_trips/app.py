@@ -1,0 +1,223 @@
+"""Textual interface for the vessel trip workflow."""
+
+import asyncio
+from pathlib import Path
+import tomllib
+
+import duckdb
+from textual import on
+from textual.app import App, ComposeResult
+from textual.containers import Horizontal, VerticalScroll
+from textual.widgets import Button, Footer, Header, Input, Label, Static
+
+from .analysis import Analysis, Coverage, parse_mmsis, validate_thresholds
+from .config import Preferences, config_path, load_preferences, save_preferences
+
+
+def describe_coverage(coverage: Coverage) -> str:
+    lines = [
+        f"First timestamp: {coverage.first}",
+        f"Last timestamp:  {coverage.last}",
+        f"Invalid or missing timestamps ignored: {coverage.invalid_timestamps}",
+        "",
+    ]
+    if coverage.gaps:
+        lines.append(f"Missing minutes: {sum(gap.minutes for gap in coverage.gaps)} in {len(coverage.gaps)} gap(s)")
+        lines.extend(f"  {gap.start} through {gap.end} ({gap.minutes} min)" for gap in coverage.gaps)
+    else:
+        lines.append("No gaps found.")
+    lines.append("\nContinue to create vessel trips, or quit.")
+    return "\n".join(lines)
+
+
+class VesselTripsApp(App):
+    TITLE = "Vessel trip analysis"
+    CSS = """
+    Screen { layout: vertical; }
+    #content { padding: 1 2; }
+    Input { margin-bottom: 1; }
+    Horizontal { height: auto; margin: 1 0; }
+    Button { margin-right: 1; }
+    #status { height: auto; color: $warning; }
+    #coverage { height: auto; margin: 1 0; }
+    """
+
+    def __init__(self, preferences_path: Path | None = None) -> None:
+        super().__init__()
+        self.preferences_path = preferences_path or config_path()
+        self.config_error = ""
+        try:
+            self.prefs = load_preferences(self.preferences_path)
+        except (OSError, ValueError, TypeError, tomllib.TOMLDecodeError) as error:
+            self.prefs = Preferences()
+            self.config_error = f"Could not load preferences: {error}"
+        self.analysis: Analysis | None = None
+        self.save_timer = None
+        self.dirty = False
+        self.last_values = {
+            "input-root": self.prefs.input_root,
+            "output-path": self.prefs.output_path,
+            "minutes": str(self.prefs.max_minutes),
+            "meters": str(self.prefs.max_meters),
+        }
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with VerticalScroll(id="content"):
+            yield Label("Input data root (CSV files are searched recursively)")
+            yield Input(self.prefs.input_root, placeholder="Directory containing CSV files", id="input-root")
+            yield Label("Output GeoParquet file")
+            yield Input(self.prefs.output_path, placeholder="Path ending in .parquet", id="output-path")
+            yield Label("MMSIs (optional; comma, semicolon, or space separated)")
+            yield Input(placeholder="Leave blank for ship types 31, 32, and 52", id="mmsis")
+            yield Label("Break after more than this many minutes")
+            yield Input(str(self.prefs.max_minutes), id="minutes")
+            yield Label("Break after more than this many meters")
+            yield Input(str(self.prefs.max_meters), id="meters")
+            with Horizontal():
+                yield Button("Inspect data", id="inspect", variant="primary")
+                yield Button("Continue", id="continue", variant="success", disabled=True)
+                yield Button("Start over", id="reset", disabled=True)
+                yield Button("Quit", id="quit")
+            yield Static(self.config_error, id="status", markup=False)
+            yield Static("", id="coverage", markup=False)
+        yield Footer()
+
+    def set_status(self, message: str) -> None:
+        self.query_one("#status", Static).update(message)
+
+    def input_value(self, identifier: str) -> str:
+        return self.query_one(f"#{identifier}", Input).value
+
+    def preferences_from_inputs(self, strict: bool = True) -> Preferences:
+        def threshold(identifier: str, previous: float) -> float:
+            try:
+                value = float(self.input_value(identifier))
+                validate_thresholds(value, value)
+                return value
+            except ValueError:
+                if strict:
+                    raise ValueError("Trip thresholds must be finite non-negative numbers.") from None
+                return previous
+
+        minutes = threshold("minutes", self.prefs.max_minutes)
+        meters = threshold("meters", self.prefs.max_meters)
+        return Preferences(self.input_value("input-root"), self.input_value("output-path"), minutes, meters)
+
+    def persist(self, strict: bool = True) -> None:
+        prefs = self.preferences_from_inputs(strict)
+        save_preferences(self.preferences_path, prefs)
+        self.prefs = prefs
+        self.dirty = False
+
+    @on(Input.Changed)
+    def input_changed(self, event: Input.Changed) -> None:
+        identifier = event.input.id
+        if identifier not in self.last_values or self.last_values[identifier] == event.value:
+            return
+        self.last_values[identifier] = event.value
+        self.dirty = True
+        if self.save_timer is not None:
+            self.save_timer.stop()
+        self.save_timer = self.set_timer(0.5, self.save_edited_preferences)
+
+    def save_edited_preferences(self) -> None:
+        try:
+            self.persist(strict=False)
+        except OSError as error:
+            self.set_status(f"Could not save preferences: {error}")
+
+    def set_editable(self, editable: bool) -> None:
+        for field in self.query(Input):
+            field.disabled = not editable
+        self.query_one("#inspect", Button).disabled = not editable
+
+    @on(Button.Pressed, "#inspect")
+    async def inspect_data(self) -> None:
+        try:
+            self.persist()
+            parse_mmsis(self.input_value("mmsis"))
+            if not self.prefs.input_root.strip():
+                raise ValueError("Enter an input data root.")
+            if not self.prefs.output_path.strip():
+                raise ValueError("Enter an output GeoParquet path.")
+            output = Path(self.prefs.output_path)
+            if output.suffix.lower() != ".parquet":
+                raise ValueError("Output path must end in .parquet.")
+            if not output.parent.is_dir():
+                raise ValueError("Output directory must already exist.")
+            if output.exists():
+                raise ValueError("Output file already exists; choose a different path.")
+        except (ValueError, OSError) as error:
+            self.set_status(str(error))
+            return
+        self.set_editable(False)
+        self.query_one("#quit", Button).disabled = True
+        self.set_status("Inspecting CSV files...")
+        self.query_one("#coverage", Static).update("")
+        analysis = None
+        try:
+            analysis = Analysis()
+            coverage = await asyncio.to_thread(analysis.inspect, Path(self.prefs.input_root))
+        except (duckdb.Error, OSError, ValueError) as error:
+            if analysis is not None:
+                analysis.close()
+            self.set_editable(True)
+            self.query_one("#quit", Button).disabled = False
+            self.set_status(f"Could not inspect data: {error}")
+            return
+        self.analysis = analysis
+        self.query_one("#coverage", Static).update(describe_coverage(coverage))
+        self.set_status("")
+        self.query_one("#continue", Button).disabled = False
+        self.query_one("#reset", Button).disabled = False
+        self.query_one("#quit", Button).disabled = False
+
+    @on(Button.Pressed, "#continue")
+    async def export_trips(self) -> None:
+        if self.analysis is None:
+            return
+        self.query_one("#continue", Button).disabled = True
+        self.query_one("#reset", Button).disabled = True
+        self.query_one("#quit", Button).disabled = True
+        self.set_status("Creating trips and writing GeoParquet...")
+        try:
+            count = await asyncio.to_thread(
+                self.analysis.export, Path(self.prefs.output_path),
+                parse_mmsis(self.input_value("mmsis")), self.prefs.max_minutes, self.prefs.max_meters,
+            )
+        except (duckdb.Error, OSError, ValueError) as error:
+            self.set_status(f"Could not create trips: {error}")
+            self.query_one("#continue", Button).disabled = False
+        else:
+            self.set_status(f"Wrote {count} trip(s) to {self.prefs.output_path}")
+        self.query_one("#reset", Button).disabled = False
+        self.query_one("#quit", Button).disabled = False
+
+    @on(Button.Pressed, "#reset")
+    def reset(self) -> None:
+        if self.analysis is not None:
+            self.analysis.close()
+            self.analysis = None
+        self.set_editable(True)
+        self.query_one("#continue", Button).disabled = True
+        self.query_one("#reset", Button).disabled = True
+        self.query_one("#coverage", Static).update("")
+        self.set_status("")
+
+    @on(Button.Pressed, "#quit")
+    def quit_app(self) -> None:
+        if self.dirty:
+            try:
+                self.persist(strict=False)
+            except OSError as error:
+                self.set_status(f"Could not save preferences: {error}")
+                return
+        if self.analysis is not None:
+            self.analysis.close()
+            self.analysis = None
+        self.exit()
+
+
+def main() -> None:
+    VesselTripsApp().run()
