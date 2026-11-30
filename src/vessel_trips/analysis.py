@@ -125,7 +125,8 @@ class Analysis:
                      AND isfinite(latitude) AND isfinite(longitude)
                      AND (CASE WHEN len(?) > 0
                                THEN TRY_CAST(mmsi_text AS BIGINT) IN (SELECT unnest(?::BIGINT[]))
-                               ELSE ship_type IN ('31', '32', '52') END)
+                               --ELSE ship_type IN ('31', '32', '52') END)
+                               ELSE (ship_type LIKE '[31]%' OR ship_type LIKE '[32]%' OR ship_type LIKE '[52]%') END)
                ), previous AS (
                    SELECT *,
                        lag(timestamp) OVER vessel_order AS prev_time,
