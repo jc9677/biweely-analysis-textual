@@ -1,6 +1,7 @@
 """Textual interface for the vessel trip workflow."""
 
 import asyncio
+from datetime import datetime
 from pathlib import Path
 import tomllib
 
@@ -12,6 +13,26 @@ from textual.widgets import Button, Footer, Header, Input, Label, Static
 
 from .analysis import Analysis, Coverage, parse_mmsis, validate_thresholds
 from .config import Preferences, config_path, load_preferences, save_preferences
+
+
+def validate_reporting_dates(start_text: str, end_text: str, first_end_text: str) -> None:
+    def parse(value: str, label: str) -> datetime:
+        value = value.strip()
+        try:
+            result = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+            if result.strftime("%Y-%m-%d %H:%M:%S") != value:
+                raise ValueError
+            return result
+        except ValueError:
+            raise ValueError(f"{label} must be a UTC date and time in YYYY-MM-DD HH:MM:SS format.") from None
+
+    start = parse(start_text, "Season start")
+    end = parse(end_text, "Season end")
+    first_end = parse(first_end_text, "First reporting period end")
+    if end <= start:
+        raise ValueError("Season end must be later than season start.")
+    if first_end <= start:
+        raise ValueError("First reporting period end must be later than season start.")
 
 
 def describe_coverage(coverage: Coverage) -> str:
@@ -70,6 +91,13 @@ class VesselTripsApp(App):
             yield Input(self.prefs.output_path, placeholder="Path ending in .parquet", id="output-path")
             yield Label("MMSIs (optional; comma, semicolon, or space separated)")
             yield Input(placeholder="Leave blank for ship types 31, 32, and 52", id="mmsis")
+            year = datetime.now().year
+            yield Label("Season start (UTC, YYYY-MM-DD HH:MM:SS)")
+            yield Input(f"{year}-06-01 07:00:00", id="season-start")
+            yield Label("Season end (UTC, YYYY-MM-DD HH:MM:SS)")
+            yield Input(f"{year}-11-01 07:00:00", id="season-end")
+            yield Label("First bi-weekly reporting period end (UTC, YYYY-MM-DD HH:MM:SS)")
+            yield Input(placeholder="Required", id="first-period-end")
             yield Label("Break after more than this many minutes")
             yield Input(str(self.prefs.max_minutes), id="minutes")
             yield Label("Break after more than this many meters")
@@ -135,6 +163,11 @@ class VesselTripsApp(App):
     @on(Button.Pressed, "#inspect")
     async def inspect_data(self) -> None:
         try:
+            validate_reporting_dates(
+                self.input_value("season-start"),
+                self.input_value("season-end"),
+                self.input_value("first-period-end"),
+            )
             self.persist()
             parse_mmsis(self.input_value("mmsis"))
             if not self.prefs.input_root.strip():

@@ -1,8 +1,10 @@
 import csv
+from datetime import datetime
 
+import pytest
 from textual.widgets import Button, Input, Static
 
-from vessel_trips.app import VesselTripsApp
+from vessel_trips.app import VesselTripsApp, validate_reporting_dates
 from vessel_trips.config import Preferences, load_preferences, save_preferences
 
 
@@ -21,8 +23,8 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         writer = csv.writer(file)
         writer.writerow(["MMSI", "Type of ship", "Latitude (DD.ddd)", "Longitude (DDD.ddd)", "Date time stamp"])
         writer.writerows([
-            ["123456780", "31", 0, 0, "2026-01-01 00:00:00"],
-            ["123456780", "31", 0, 0.001, "2026-01-01 00:02:00"],
+            ["123456780", "[31] Towing", 0, 0, "2026-01-01 00:00:00"],
+            ["123456780", "[31] Towing", 0, 0.001, "2026-01-01 00:02:00"],
         ])
     config = tmp_path / "config.toml"
     output = tmp_path / "out.parquet"
@@ -30,6 +32,9 @@ async def test_tui_inspect_continue_and_save(tmp_path):
     async with app.run_test(size=(120, 45)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
         app.query_one("#output-path", Input).value = str(output)
+        app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
+        app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
+        app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
         app.query_one("#minutes", Input).value = "15"
         await pilot.click("#inspect")
         await pilot.pause()
@@ -67,6 +72,9 @@ async def test_quit_after_review_without_export(tmp_path):
     async with app.run_test(size=(120, 45)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
         app.query_one("#output-path", Input).value = str(output)
+        app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
+        app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
+        app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
         await pilot.click("#inspect")
         await pilot.pause()
         assert "No gaps found." in str(app.query_one("#coverage", Static).render())
@@ -83,3 +91,40 @@ async def test_preferences_save_valid_edits_even_with_an_invalid_threshold(tmp_p
         app.query_one("#meters", Input).value = "5000"
         await pilot.pause(0.7)
         assert load_preferences(config) == Preferences(r"C:\new\data", "", 60, 5000)
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "first_end", "error"),
+    [
+        ("2026-06-01 07:00:00", "2026-11-01 07:00:00", "", "First reporting period end"),
+        ("bad", "2026-11-01 07:00:00", "2026-06-15 07:00:00", "Season start"),
+        ("2026-06-01 07:00:00", "2026-02-30 07:00:00", "2026-06-15 07:00:00", "Season end"),
+        ("2026-06-01 07:00:00", "2026-11-01 07:00:00", "2026-06-01 07:00:00", "later than season start"),
+        ("2026-06-01 07:00:00", "2026-11-01 07:00:00", "2026-06-01 06:59:59", "later than season start"),
+        ("2026-06-01 07:00:00", "2026-06-01 07:00:00", "2026-06-15 07:00:00", "Season end must be later"),
+        ("2026-06-01 07:00:00", "2026-11-01 07:00:00", "2026-06-15 07:00:00+02:00", "First reporting period end"),
+    ],
+)
+def test_invalid_reporting_dates(start, end, first_end, error):
+    with pytest.raises(ValueError, match=error):
+        validate_reporting_dates(start, end, first_end)
+
+
+def test_valid_reporting_dates_across_years():
+    validate_reporting_dates("2026-12-31 23:59:59", "2027-06-01 00:00:00", "2027-01-01 00:00:00")
+
+
+async def test_tui_reporting_date_defaults_and_validation(tmp_path):
+    app = VesselTripsApp(tmp_path / "config.toml")
+    async with app.run_test(size=(120, 45)) as pilot:
+        year = datetime.now().year
+        assert app.query_one("#season-start", Input).value == f"{year}-06-01 07:00:00"
+        assert app.query_one("#season-end", Input).value == f"{year}-11-01 07:00:00"
+        assert app.query_one("#first-period-end", Input).value == ""
+        await pilot.click("#inspect")
+        assert "First reporting period end" in str(app.query_one("#status", Static).render())
+        assert app.query_one("#continue", Button).disabled
+        app.query_one("#first-period-end", Input).value = f"{year}-06-01 07:00:00"
+        await pilot.pause(0.3)
+        await pilot.click("#inspect")
+        assert "later than season start" in str(app.query_one("#status", Static).render())
