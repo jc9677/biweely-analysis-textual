@@ -10,7 +10,7 @@ from vessel_trips.config import Preferences, load_preferences, save_preferences
 
 def test_preferences_roundtrip_windows_paths(tmp_path):
     path = tmp_path / "settings" / "config.toml"
-    prefs = Preferences(r"C:\Users\Name\AIS data", r"D:\results", 12.5, 8000)
+    prefs = Preferences(r"C:\Users\Name\AIS data", r"D:\results", 12.5, 8000, "2026-06-15 07:00:00")
     save_preferences(path, prefs)
     assert load_preferences(path) == prefs
     assert load_preferences(tmp_path / "missing.toml") == Preferences()
@@ -49,6 +49,7 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         assert output_dir.is_dir()
         assert "2026-01-01 00:01:00" in str(app.query_one("#coverage", Static).render())
         assert load_preferences(config).max_minutes == 15
+        assert load_preferences(config).first_period_end == "2026-01-15 00:00:00"
         await pilot.click("#continue")
         await pilot.pause()
         assert output.is_file()
@@ -100,10 +101,19 @@ async def test_preferences_save_valid_edits_even_with_an_invalid_threshold(tmp_p
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 45)) as pilot:
         app.query_one("#output-dir", Input).value = r"C:\new\data"
+        app.query_one("#first-period-end", Input).value = "2026-06-15 07:00:00"
         app.query_one("#minutes", Input).value = ""
         app.query_one("#meters", Input).value = "5000"
         await pilot.pause(0.7)
-        assert load_preferences(config) == Preferences("", r"C:\new\data", 60, 5000)
+        assert load_preferences(config) == Preferences("", r"C:\new\data", 60, 5000, "2026-06-15 07:00:00")
+
+
+async def test_tui_restores_saved_first_period_end(tmp_path):
+    config = tmp_path / "config.toml"
+    save_preferences(config, Preferences(first_period_end="2026-06-15 07:00:00"))
+    app = VesselTripsApp(config)
+    async with app.run_test(size=(120, 45)):
+        assert app.query_one("#first-period-end", Input).value == "2026-06-15 07:00:00"
 
 
 @pytest.mark.parametrize(

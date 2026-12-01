@@ -15,6 +15,7 @@ class Preferences:
     output_dir: str = ""
     max_minutes: float = 60.0
     max_meters: float = 20000.0
+    first_period_end: str = ""
 
 
 def config_path() -> Path:
@@ -38,8 +39,12 @@ def load_preferences(path: Path) -> Preferences:
             legacy_output = str(Path(legacy_output).parent)
         data["output_dir"] = legacy_output
     prefs = Preferences(**data)
-    if not isinstance(prefs.input_root, str) or not isinstance(prefs.output_dir, str):
-        raise ValueError("Saved paths must be strings.")
+    if (
+        not isinstance(prefs.input_root, str)
+        or not isinstance(prefs.output_dir, str)
+        or not isinstance(prefs.first_period_end, str)
+    ):
+        raise ValueError("Saved paths and reporting period end must be strings.")
     for value in (prefs.max_minutes, prefs.max_meters):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise ValueError("Saved thresholds must be finite non-negative numbers.")
@@ -53,6 +58,7 @@ def save_preferences(path: Path, prefs: Preferences) -> None:
         f"output_dir = {json.dumps(prefs.output_dir, ensure_ascii=False)}\n"
         f"max_minutes = {prefs.max_minutes}\n"
         f"max_meters = {prefs.max_meters}\n"
+        f"first_period_end = {json.dumps(prefs.first_period_end, ensure_ascii=False)}\n"
     )
     temporary_path = None
     try:

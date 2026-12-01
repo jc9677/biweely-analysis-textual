@@ -80,6 +80,7 @@ class VesselTripsApp(App):
             "output-dir": self.prefs.output_dir,
             "minutes": str(self.prefs.max_minutes),
             "meters": str(self.prefs.max_meters),
+            "first-period-end": self.prefs.first_period_end,
         }
 
     def compose(self) -> ComposeResult:
@@ -101,7 +102,7 @@ class VesselTripsApp(App):
             yield Label("Season end (UTC, YYYY-MM-DD HH:MM:SS)")
             yield Input(f"{year}-11-01 07:00:00", id="season-end")
             yield Label("First bi-weekly reporting period end (UTC, YYYY-MM-DD HH:MM:SS)")
-            yield Input(placeholder="Required", id="first-period-end")
+            yield Input(self.prefs.first_period_end, placeholder="Required", id="first-period-end")
             yield Label("Break after more than this many minutes")
             yield Input(str(self.prefs.max_minutes), id="minutes")
             yield Label("Break after more than this many meters")
@@ -137,7 +138,13 @@ class VesselTripsApp(App):
 
         minutes = threshold("minutes", self.prefs.max_minutes)
         meters = threshold("meters", self.prefs.max_meters)
-        return Preferences(self.input_value("input-root"), self.input_value("output-dir"), minutes, meters)
+        return Preferences(
+            self.input_value("input-root"),
+            self.input_value("output-dir"),
+            minutes,
+            meters,
+            self.input_value("first-period-end"),
+        )
 
     def persist(self, strict: bool = True) -> None:
         prefs = self.preferences_from_inputs(strict)
