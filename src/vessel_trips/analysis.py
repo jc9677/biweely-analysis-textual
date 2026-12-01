@@ -73,11 +73,59 @@ class Analysis:
         if not files:
             raise ValueError("No CSV files found under the input data root.")
 
-        self.connection.execute(
-            """CREATE OR REPLACE TEMP TABLE raw_data AS
-               SELECT * FROM read_csv(?, all_varchar=true, union_by_name=true, hive_partitioning=false)""",
-            [files],
-        )
+        # self.connection.execute(
+        #     """CREATE OR REPLACE TEMP TABLE raw_data AS
+        #        --SELECT * FROM read_csv(?, all_varchar=true, union_by_name=true, hive_partitioning=false, sample_size=1000, strict_mode=false, null_padding=true,
+        #        SELECT MMSI, 
+        #             "Type of ship", 
+        #             "Latitude (DD.ddd)", 
+        #             "Longitude (DDD.ddd)", 
+        #             "Date time stamp" 
+        #        FROM read_csv(?, 
+        #             sample_size=-1, 
+        #             strict_mode=false, 
+        #             null_padding=true, 
+        #             files_to_sniff=2, 
+        #             nullstr = ['Not available','','Not defined','N/A'],
+        #             escape='"',
+        #             all_varchar=true,
+        #             types={
+        #                 'MMSI':'BIGINT', 
+        #                 'Date time stamp':'TIMESTAMP', 
+        #                 'Longitude (DDD.ddd)':'DOUBLE', 
+        #                 'Electronic fixing device':'VARCHAR', 
+        #                 'SOG (knts)':'VARCHAR', 
+        #                 'DimensionA':'VARCHAR', 
+        #                 'DimensionB':'VARCHAR', 
+        #                 'DimensionC':'VARCHAR', 
+        #                 'DimensionD':'VARCHAR', 
+        #                 'Msg type':'VARCHAR', 
+        #                 'ROT (deg/min)':'VARCHAR', 
+        #                 'True heading':'VARCHAR'})
+
+        #        """,
+        #     [files],
+        # )
+        self.connection.execute("""
+            CREATE OR REPLACE TEMP TABLE raw_data AS
+            SELECT
+                MMSI,
+                "Type of ship",
+                "Latitude (DD.ddd)",
+                "Longitude (DDD.ddd)",
+                "Date time stamp"
+            FROM read_csv(
+                ?,
+                all_varchar = true,
+                sample_size = -1,
+                strict_mode = false,
+                null_padding = true,
+                files_to_sniff = 2,
+                nullstr = ['Not available', '', 'Not defined', 'N/A'],
+                escape = '"'
+            )
+        """, [files])
+        
         columns = {row[1] for row in self.connection.execute("PRAGMA table_info('raw_data')").fetchall()}
         required = {"MMSI", "Type of ship", "Latitude (DD.ddd)", "Longitude (DDD.ddd)", "Date time stamp"}
         missing = sorted(required - columns)
