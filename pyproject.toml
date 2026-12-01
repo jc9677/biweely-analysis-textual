@@ -9,6 +9,10 @@ description = "Inspect AIS data gaps and build vessel trips."
 requires-python = ">=3.15.2"
 dependencies = [
     "duckdb>=2.0.0",
+    "ipykernel>=7.4.0",
+    "lonboard>=0.11.1",
+    "pyarrow>=26.0.1",
+    "shapely>=2.2.0",
     "textual>=8.2,<9",
 ]
 
