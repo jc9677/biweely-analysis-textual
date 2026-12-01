@@ -12,7 +12,7 @@ import tomllib
 @dataclass
 class Preferences:
     input_root: str = ""
-    output_path: str = ""
+    output_dir: str = ""
     max_minutes: float = 60.0
     max_meters: float = 20000.0
 
@@ -30,8 +30,15 @@ def load_preferences(path: Path) -> Preferences:
         return Preferences()
     with path.open("rb") as file:
         data = tomllib.load(file)
+    if "output_path" in data:
+        if "output_dir" in data:
+            raise ValueError("Saved preferences cannot contain both output_path and output_dir.")
+        legacy_output = data.pop("output_path")
+        if isinstance(legacy_output, str) and Path(legacy_output).suffix.lower() == ".parquet":
+            legacy_output = str(Path(legacy_output).parent)
+        data["output_dir"] = legacy_output
     prefs = Preferences(**data)
-    if not isinstance(prefs.input_root, str) or not isinstance(prefs.output_path, str):
+    if not isinstance(prefs.input_root, str) or not isinstance(prefs.output_dir, str):
         raise ValueError("Saved paths must be strings.")
     for value in (prefs.max_minutes, prefs.max_meters):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
@@ -43,7 +50,7 @@ def save_preferences(path: Path, prefs: Preferences) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     content = (
         f"input_root = {json.dumps(prefs.input_root, ensure_ascii=False)}\n"
-        f"output_path = {json.dumps(prefs.output_path, ensure_ascii=False)}\n"
+        f"output_dir = {json.dumps(prefs.output_dir, ensure_ascii=False)}\n"
         f"max_minutes = {prefs.max_minutes}\n"
         f"max_meters = {prefs.max_meters}\n"
     )

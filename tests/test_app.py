@@ -10,10 +10,16 @@ from vessel_trips.config import Preferences, load_preferences, save_preferences
 
 def test_preferences_roundtrip_windows_paths(tmp_path):
     path = tmp_path / "settings" / "config.toml"
-    prefs = Preferences(r"C:\Users\Name\AIS data", r"D:\results\trips.parquet", 12.5, 8000)
+    prefs = Preferences(r"C:\Users\Name\AIS data", r"D:\results", 12.5, 8000)
     save_preferences(path, prefs)
     assert load_preferences(path) == prefs
     assert load_preferences(tmp_path / "missing.toml") == Preferences()
+
+
+def test_preferences_migrate_legacy_output_file(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('output_path = "/data/results/trips.parquet"\n', encoding="utf-8")
+    assert load_preferences(path).output_dir == "/data/results"
 
 
 async def test_tui_inspect_continue_and_save(tmp_path):
@@ -27,11 +33,12 @@ async def test_tui_inspect_continue_and_save(tmp_path):
             ["123456780", "[31] Towing", 0, 0.001, "2026-01-01 00:02:00"],
         ])
     config = tmp_path / "config.toml"
-    output = tmp_path / "out.parquet"
+    output_dir = tmp_path / "out"
+    output = output_dir / "trips.parquet"
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 45)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
-        app.query_one("#output-path", Input).value = str(output)
+        app.query_one("#output-dir", Input).value = str(output_dir)
         app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
         app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
         app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
@@ -39,6 +46,7 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         await pilot.click("#inspect")
         await pilot.pause()
         assert not app.query_one("#continue", Button).disabled
+        assert output_dir.is_dir()
         assert "2026-01-01 00:01:00" in str(app.query_one("#coverage", Static).render())
         assert load_preferences(config).max_minutes == 15
         await pilot.click("#continue")
@@ -59,7 +67,8 @@ async def test_tui_shows_invalid_preferences(tmp_path):
         assert config.read_text(encoding="utf-8") == "invalid = ["
 
 
-async def test_quit_after_review_without_export(tmp_path):
+async def test_quit_after_review_without_export(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     root = tmp_path / "input"
     root.mkdir()
     (root / "data.csv").write_text(
@@ -67,17 +76,21 @@ async def test_quit_after_review_without_export(tmp_path):
         "123456780,31,0,0,2026-01-01 00:00:00\n", encoding="utf-8"
     )
     config = tmp_path / "config.toml"
-    output = tmp_path / "out.parquet"
+    output_dir = tmp_path / "OUTPUT"
+    output = output_dir / "trips.parquet"
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 45)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
-        app.query_one("#output-path", Input).value = str(output)
+        assert app.query_one("#output-dir", Input).placeholder == (
+            "Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT"
+        )
         app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
         app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
         app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
         await pilot.click("#inspect")
         await pilot.pause()
         assert "No gaps found." in str(app.query_one("#coverage", Static).render())
+        assert output_dir.is_dir()
         await pilot.click("#quit")
     assert not output.exists()
 
@@ -86,11 +99,11 @@ async def test_preferences_save_valid_edits_even_with_an_invalid_threshold(tmp_p
     config = tmp_path / "config.toml"
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 45)) as pilot:
-        app.query_one("#input-root", Input).value = r"C:\new\data"
+        app.query_one("#output-dir", Input).value = r"C:\new\data"
         app.query_one("#minutes", Input).value = ""
         app.query_one("#meters", Input).value = "5000"
         await pilot.pause(0.7)
-        assert load_preferences(config) == Preferences(r"C:\new\data", "", 60, 5000)
+        assert load_preferences(config) == Preferences("", r"C:\new\data", 60, 5000)
 
 
 @pytest.mark.parametrize(

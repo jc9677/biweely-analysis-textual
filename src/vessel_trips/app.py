@@ -77,7 +77,7 @@ class VesselTripsApp(App):
         self.dirty = False
         self.last_values = {
             "input-root": self.prefs.input_root,
-            "output-path": self.prefs.output_path,
+            "output-dir": self.prefs.output_dir,
             "minutes": str(self.prefs.max_minutes),
             "meters": str(self.prefs.max_meters),
         }
@@ -87,8 +87,12 @@ class VesselTripsApp(App):
         with VerticalScroll(id="content"):
             yield Label("Input data root (CSV files are searched recursively)")
             yield Input(self.prefs.input_root, placeholder="Directory containing CSV files", id="input-root")
-            yield Label("Output GeoParquet file")
-            yield Input(self.prefs.output_path, placeholder="Path ending in .parquet", id="output-path")
+            yield Label("Output directory")
+            yield Input(
+                self.prefs.output_dir,
+                placeholder="Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT",
+                id="output-dir",
+            )
             yield Label("MMSIs (optional; comma, semicolon, or space separated)")
             yield Input(placeholder="Leave blank for ship types 31, 32, and 52", id="mmsis")
             year = datetime.now().year
@@ -117,6 +121,9 @@ class VesselTripsApp(App):
     def input_value(self, identifier: str) -> str:
         return self.query_one(f"#{identifier}", Input).value
 
+    def output_directory(self) -> Path:
+        return Path(self.prefs.output_dir.strip() or "OUTPUT")
+
     def preferences_from_inputs(self, strict: bool = True) -> Preferences:
         def threshold(identifier: str, previous: float) -> float:
             try:
@@ -130,7 +137,7 @@ class VesselTripsApp(App):
 
         minutes = threshold("minutes", self.prefs.max_minutes)
         meters = threshold("meters", self.prefs.max_meters)
-        return Preferences(self.input_value("input-root"), self.input_value("output-path"), minutes, meters)
+        return Preferences(self.input_value("input-root"), self.input_value("output-dir"), minutes, meters)
 
     def persist(self, strict: bool = True) -> None:
         prefs = self.preferences_from_inputs(strict)
@@ -172,15 +179,11 @@ class VesselTripsApp(App):
             parse_mmsis(self.input_value("mmsis"))
             if not self.prefs.input_root.strip():
                 raise ValueError("Enter an input data root.")
-            if not self.prefs.output_path.strip():
-                raise ValueError("Enter an output GeoParquet path.")
-            output = Path(self.prefs.output_path)
-            if output.suffix.lower() != ".parquet":
-                raise ValueError("Output path must end in .parquet.")
-            if not output.parent.is_dir():
-                raise ValueError("Output directory must already exist.")
+            output_dir = self.output_directory()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            output = output_dir / "trips.parquet"
             if output.exists():
-                raise ValueError("Output file already exists; choose a different path.")
+                raise ValueError("trips.parquet already exists in the output directory.")
         except (ValueError, OSError) as error:
             self.set_status(str(error))
             return
@@ -215,15 +218,16 @@ class VesselTripsApp(App):
         self.query_one("#quit", Button).disabled = True
         self.set_status("Creating trips and writing GeoParquet...")
         try:
+            output = self.output_directory() / "trips.parquet"
             count = await asyncio.to_thread(
-                self.analysis.export, Path(self.prefs.output_path),
+                self.analysis.export, output,
                 parse_mmsis(self.input_value("mmsis")), self.prefs.max_minutes, self.prefs.max_meters,
             )
         except (duckdb.Error, OSError, ValueError) as error:
             self.set_status(f"Could not create trips: {error}")
             self.query_one("#continue", Button).disabled = False
         else:
-            self.set_status(f"Wrote {count} trip(s) to {self.prefs.output_path}")
+            self.set_status(f"Wrote {count} trip(s) to {output}")
         self.query_one("#reset", Button).disabled = False
         self.query_one("#quit", Button).disabled = False
 

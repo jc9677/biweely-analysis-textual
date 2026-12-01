@@ -43,6 +43,17 @@ def raise_walk_error(error: OSError) -> None:
     raise error
 
 
+def without_trailing_separators(path: Path) -> Path:
+    text = str(path)
+    trimmed = text.rstrip("/\\")
+    if trimmed == text:
+        return path
+    anchor = path.anchor
+    if not trimmed or trimmed == anchor.rstrip("/\\"):
+        return Path(anchor or text[0])
+    return Path(trimmed)
+
+
 class Analysis:
     def __init__(self) -> None:
         self.connection = duckdb.connect()
@@ -51,6 +62,7 @@ class Analysis:
         self.connection.close()
 
     def inspect(self, root: Path) -> Coverage:
+        root = without_trailing_separators(root)
         if not root.is_dir():
             raise ValueError("Input data root must be an existing directory.")
         files = sorted(

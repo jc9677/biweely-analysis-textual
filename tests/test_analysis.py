@@ -1,6 +1,7 @@
 import csv
 import json
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -40,6 +41,13 @@ def test_coverage_uses_all_valid_timestamps_across_recursive_files(tmp_path, ana
     assert result.last == datetime(2026, 1, 1, 12, 4)
     assert result.invalid_timestamps == 1
     assert result.gaps == [Gap(datetime(2026, 1, 1, 12, 1), datetime(2026, 1, 1, 12, 2), 2)]
+
+
+@pytest.mark.parametrize("separator", ["/", "\\"])
+def test_inspect_accepts_trailing_directory_separator(tmp_path, analysis, separator):
+    write_csv(tmp_path / "data.csv", [["", "", "", "", "2026-01-01 12:00:00"]])
+    root = Path(f"{tmp_path}{separator}")
+    assert analysis.inspect(root).first == datetime(2026, 1, 1, 12, 0)
 
 
 def test_no_gap_and_no_valid_timestamps(tmp_path, analysis):
