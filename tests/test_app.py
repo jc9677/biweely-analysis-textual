@@ -10,7 +10,15 @@ from vessel_trips.config import Preferences, load_preferences, save_preferences
 
 def test_preferences_roundtrip_windows_paths(tmp_path):
     path = tmp_path / "settings" / "config.toml"
-    prefs = Preferences(r"C:\Users\Name\AIS data", r"D:\results", 12.5, 8000, "2026-06-15 07:00:00")
+    prefs = Preferences(
+        r"C:\Users\Name\AIS data",
+        r"D:\results",
+        12.5,
+        8000,
+        "2026-06-15 07:00:00",
+        "2026-06-01 07:00:00",
+        "2026-11-01 07:00:00",
+    )
     save_preferences(path, prefs)
     assert load_preferences(path) == prefs
     assert load_preferences(tmp_path / "missing.toml") == Preferences()
@@ -40,7 +48,7 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         app.query_one("#input-root", Input).value = str(root)
         app.query_one("#output-dir", Input).value = str(output_dir)
         app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
-        app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
+        app.query_one("#season-end", Input).value = "2026-11-02 07:00:00"
         app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
         app.query_one("#minutes", Input).value = "15"
         await pilot.click("#inspect")
@@ -50,6 +58,8 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         assert "2026-01-01 00:01:00" in str(app.query_one("#coverage", Static).render())
         assert load_preferences(config).max_minutes == 15
         assert load_preferences(config).first_period_end == "2026-01-15 00:00:00"
+        assert load_preferences(config).season_start == "2026-01-01 00:00:00"
+        assert load_preferences(config).season_end == "2026-11-02 07:00:00"
         await pilot.click("#continue")
         await pilot.pause()
         assert output.is_file()
@@ -101,19 +111,42 @@ async def test_preferences_save_valid_edits_even_with_an_invalid_threshold(tmp_p
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 45)) as pilot:
         app.query_one("#output-dir", Input).value = r"C:\new\data"
+        app.query_one("#season-start", Input).value = "2026-05-01 07:00:00"
+        app.query_one("#season-end", Input).value = "2026-12-01 07:00:00"
         app.query_one("#first-period-end", Input).value = "2026-06-15 07:00:00"
         app.query_one("#minutes", Input).value = ""
         app.query_one("#meters", Input).value = "5000"
         await pilot.pause(0.7)
-        assert load_preferences(config) == Preferences("", r"C:\new\data", 60, 5000, "2026-06-15 07:00:00")
+        assert load_preferences(config) == Preferences(
+            "", r"C:\new\data", 60, 5000, "2026-06-15 07:00:00",
+            "2026-05-01 07:00:00", "2026-12-01 07:00:00",
+        )
+
+
+async def test_other_preference_edits_do_not_persist_season_defaults(tmp_path):
+    config = tmp_path / "config.toml"
+    app = VesselTripsApp(config)
+    async with app.run_test(size=(120, 45)) as pilot:
+        app.query_one("#meters", Input).value = "15000"
+        await pilot.pause(0.7)
+        prefs = load_preferences(config)
+        assert prefs.max_meters == 15000
+        assert prefs.season_start == ""
+        assert prefs.season_end == ""
 
 
 async def test_tui_restores_saved_first_period_end(tmp_path):
     config = tmp_path / "config.toml"
-    save_preferences(config, Preferences(first_period_end="2026-06-15 07:00:00"))
+    save_preferences(config, Preferences(
+        first_period_end="2026-06-15 07:00:00",
+        season_start="2026-05-01 07:00:00",
+        season_end="2026-12-01 07:00:00",
+    ))
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 45)):
         assert app.query_one("#first-period-end", Input).value == "2026-06-15 07:00:00"
+        assert app.query_one("#season-start", Input).value == "2026-05-01 07:00:00"
+        assert app.query_one("#season-end", Input).value == "2026-12-01 07:00:00"
 
 
 @pytest.mark.parametrize(

@@ -75,12 +75,18 @@ class VesselTripsApp(App):
         self.analysis: Analysis | None = None
         self.save_timer = None
         self.dirty = False
+        self.edited_season_fields: set[str] = set()
+        year = datetime.now().year
+        self.default_season_start = f"{year}-06-01 07:00:00"
+        self.default_season_end = f"{year}-11-01 07:00:00"
         self.last_values = {
             "input-root": self.prefs.input_root,
             "output-dir": self.prefs.output_dir,
             "minutes": str(self.prefs.max_minutes),
             "meters": str(self.prefs.max_meters),
             "first-period-end": self.prefs.first_period_end,
+            "season-start": self.prefs.season_start or self.default_season_start,
+            "season-end": self.prefs.season_end or self.default_season_end,
         }
 
     def compose(self) -> ComposeResult:
@@ -96,11 +102,10 @@ class VesselTripsApp(App):
             )
             yield Label("MMSIs (optional; comma, semicolon, or space separated)")
             yield Input(placeholder="Leave blank for ship types 31, 32, and 52", id="mmsis")
-            year = datetime.now().year
             yield Label("Season start (UTC, YYYY-MM-DD HH:MM:SS)")
-            yield Input(f"{year}-06-01 07:00:00", id="season-start")
+            yield Input(self.prefs.season_start or self.default_season_start, id="season-start")
             yield Label("Season end (UTC, YYYY-MM-DD HH:MM:SS)")
-            yield Input(f"{year}-11-01 07:00:00", id="season-end")
+            yield Input(self.prefs.season_end or self.default_season_end, id="season-end")
             yield Label("First bi-weekly reporting period end (UTC, YYYY-MM-DD HH:MM:SS)")
             yield Input(self.prefs.first_period_end, placeholder="Required", id="first-period-end")
             yield Label("Break after more than this many minutes")
@@ -144,6 +149,16 @@ class VesselTripsApp(App):
             minutes,
             meters,
             self.input_value("first-period-end"),
+            (
+                self.input_value("season-start")
+                if "season-start" in self.edited_season_fields
+                else self.prefs.season_start
+            ),
+            (
+                self.input_value("season-end")
+                if "season-end" in self.edited_season_fields
+                else self.prefs.season_end
+            ),
         )
 
     def persist(self, strict: bool = True) -> None:
@@ -158,6 +173,8 @@ class VesselTripsApp(App):
         if identifier not in self.last_values or self.last_values[identifier] == event.value:
             return
         self.last_values[identifier] = event.value
+        if identifier in {"season-start", "season-end"}:
+            self.edited_season_fields.add(identifier)
         self.dirty = True
         if self.save_timer is not None:
             self.save_timer.stop()
