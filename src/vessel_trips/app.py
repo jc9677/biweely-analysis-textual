@@ -8,8 +8,9 @@ import tomllib
 import duckdb
 from textual import on
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, Footer, Header, Input, Label, Static
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, Static
 
 from .analysis import Analysis, Coverage, parse_mmsis, validate_thresholds
 from .config import Preferences, config_path, load_preferences, save_preferences
@@ -49,6 +50,34 @@ def describe_coverage(coverage: Coverage) -> str:
         lines.append("No gaps found.")
     lines.append("\nContinue to create vessel trips, or quit.")
     return "\n".join(lines)
+
+
+class ConfirmAllVesselsScreen(ModalScreen[bool]):
+    CSS = """
+    ConfirmAllVesselsScreen { align: center middle; }
+    #confirm-dialog { width: 72; height: auto; padding: 1 2; border: thick $warning; background: $surface; }
+    #confirm-message { height: auto; margin-bottom: 1; }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="confirm-dialog"):
+            yield Static(
+                "Neither filter is enabled. This will produce tracks for all vessel types "
+                "in the entire dataset. Continue?",
+                id="confirm-message",
+                markup=False,
+            )
+            with Horizontal():
+                yield Button("Export all vessels", id="confirm-all", variant="warning")
+                yield Button("Cancel", id="cancel-all")
+
+    @on(Button.Pressed, "#confirm-all")
+    def confirm(self) -> None:
+        self.dismiss(True)
+
+    @on(Button.Pressed, "#cancel-all")
+    def cancel(self) -> None:
+        self.dismiss(False)
 
 
 class VesselTripsApp(App):
@@ -100,8 +129,10 @@ class VesselTripsApp(App):
                 placeholder="Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT",
                 id="output-dir",
             )
-            yield Label("MMSIs (optional; comma, semicolon, or space separated)")
-            yield Input(placeholder="Leave blank for ship types 31, 32, and 52", id="mmsis")
+            yield Checkbox("Include ship types 31, 32, and 52", value=True, id="include-ship-types")
+            yield Checkbox("Include specified MMSIs", id="include-mmsis")
+            yield Label("MMSIs (comma, semicolon, or space separated)")
+            yield Input(placeholder="Required when including specified MMSIs", id="mmsis")
             yield Label("Season start (UTC, YYYY-MM-DD HH:MM:SS)")
             yield Input(self.prefs.season_start or self.default_season_start, id="season-start")
             yield Label("Season end (UTC, YYYY-MM-DD HH:MM:SS)")
@@ -189,6 +220,8 @@ class VesselTripsApp(App):
     def set_editable(self, editable: bool) -> None:
         for field in self.query(Input):
             field.disabled = not editable
+        for field in self.query(Checkbox):
+            field.disabled = not editable
         self.query_one("#inspect", Button).disabled = not editable
 
     @on(Button.Pressed, "#inspect")
@@ -200,7 +233,10 @@ class VesselTripsApp(App):
                 self.input_value("first-period-end"),
             )
             self.persist()
-            parse_mmsis(self.input_value("mmsis"))
+            include_mmsis = self.query_one("#include-mmsis", Checkbox).value
+            mmsis = parse_mmsis(self.input_value("mmsis")) if include_mmsis else []
+            if include_mmsis and not mmsis:
+                raise ValueError("Enter at least one MMSI or turn off the MMSI filter.")
             if not self.prefs.input_root.strip():
                 raise ValueError("Enter an input data root.")
             output_dir = self.output_directory()
@@ -234,9 +270,21 @@ class VesselTripsApp(App):
         self.query_one("#quit", Button).disabled = False
 
     @on(Button.Pressed, "#continue")
-    async def export_trips(self) -> None:
+    def export_trips(self) -> None:
         if self.analysis is None:
             return
+        include_ship_types = self.query_one("#include-ship-types", Checkbox).value
+        include_mmsis = self.query_one("#include-mmsis", Checkbox).value
+        if not include_ship_types and not include_mmsis:
+            self.push_screen(ConfirmAllVesselsScreen(), self.confirm_all_vessels)
+            return
+        self.run_worker(self.write_trips(include_ship_types, include_mmsis), exclusive=True)
+
+    def confirm_all_vessels(self, confirmed: bool | None) -> None:
+        if confirmed:
+            self.run_worker(self.write_trips(False, False), exclusive=True)
+
+    async def write_trips(self, include_ship_types: bool, include_mmsis: bool) -> None:
         self.query_one("#continue", Button).disabled = True
         self.query_one("#reset", Button).disabled = True
         self.query_one("#quit", Button).disabled = True
@@ -245,7 +293,11 @@ class VesselTripsApp(App):
             output = self.output_directory() / "trips.parquet"
             count = await asyncio.to_thread(
                 self.analysis.export, output,
-                parse_mmsis(self.input_value("mmsis")), self.prefs.max_minutes, self.prefs.max_meters,
+                parse_mmsis(self.input_value("mmsis")) if include_mmsis else [],
+                self.prefs.max_minutes,
+                self.prefs.max_meters,
+                include_ship_types,
+                include_mmsis,
             )
         except (duckdb.Error, OSError, ValueError) as error:
             self.set_status(f"Could not create trips: {error}")

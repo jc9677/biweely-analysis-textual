@@ -165,12 +165,22 @@ class Analysis:
         ).fetchall()
         return Coverage(first, last, [Gap(*row) for row in rows], invalid)
 
-    def export(self, output: Path, mmsis: list[int], minutes: float, meters: float) -> int:
+    def export(
+        self,
+        output: Path,
+        mmsis: list[int],
+        minutes: float,
+        meters: float,
+        include_ship_types: bool = True,
+        include_mmsis: bool = False,
+    ) -> int:
         validate_thresholds(minutes, meters)
         if output.suffix.lower() != ".parquet":
             raise ValueError("Output path must end in .parquet.")
         if not output.parent.is_dir():
             raise ValueError("Output directory must already exist.")
+        if include_mmsis and not mmsis:
+            raise ValueError("Enter at least one MMSI or turn off the MMSI filter.")
         self.connection.execute("INSTALL spatial; LOAD spatial; SET geometry_always_xy=true")
         self.connection.execute(
             """CREATE OR REPLACE TEMP TABLE trips AS
@@ -183,10 +193,11 @@ class Analysis:
                      AND timestamp IS NOT NULL AND isfinite(timestamp)
                      AND latitude BETWEEN -90 AND 90 AND longitude BETWEEN -180 AND 180
                      AND isfinite(latitude) AND isfinite(longitude)
-                     AND (CASE WHEN len(?) > 0
-                               THEN TRY_CAST(mmsi_text AS BIGINT) IN (SELECT unnest(?::BIGINT[]))
-                               --ELSE ship_type IN ('31', '32', '52') END)
-                               ELSE (ship_type LIKE '[31]%' OR ship_type LIKE '[32]%' OR ship_type LIKE '[52]%') END)
+                     AND (
+                         (? AND (ship_type LIKE '[31]%' OR ship_type LIKE '[32]%' OR ship_type LIKE '[52]%'))
+                         OR (? AND TRY_CAST(mmsi_text AS BIGINT) IN (SELECT unnest(?::BIGINT[])))
+                         OR (NOT ? AND NOT ?)
+                     )
                ), previous AS (
                    SELECT *,
                        lag(timestamp) OVER vessel_order AS prev_time,
@@ -221,7 +232,7 @@ class Analysis:
                       mmsi, start_time, end_time, point_count,
                       ST_SetCRS(CASE WHEN point_count = 1 THEN vertices[1] ELSE ST_MakeLine(vertices) END, 'OGC:CRS84') AS geometry
                FROM named""",
-            [mmsis, mmsis, minutes, meters],
+            [include_ship_types, include_mmsis, mmsis, include_ship_types, include_mmsis, minutes, meters],
         )
         count = self.connection.execute("SELECT count(*) FROM trips").fetchone()[0]
         if not count:

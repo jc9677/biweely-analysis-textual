@@ -2,7 +2,7 @@ import csv
 from datetime import datetime
 
 import pytest
-from textual.widgets import Button, Input, Static
+from textual.widgets import Button, Checkbox, Input, Static
 
 from vessel_trips.app import VesselTripsApp, validate_reporting_dates
 from vessel_trips.config import Preferences, load_preferences, save_preferences
@@ -39,14 +39,17 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         writer.writerows([
             ["123456780", "[31] Towing", 0, 0, "2026-01-01 00:00:00"],
             ["123456780", "[31] Towing", 0, 0.001, "2026-01-01 00:02:00"],
+            ["123456781", "[70] Cargo", 10, 10, "2026-01-01 00:00:00"],
         ])
     config = tmp_path / "config.toml"
     output_dir = tmp_path / "out"
     output = output_dir / "trips.parquet"
     app = VesselTripsApp(config)
-    async with app.run_test(size=(120, 45)) as pilot:
+    async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
         app.query_one("#output-dir", Input).value = str(output_dir)
+        app.query_one("#include-mmsis", Checkbox).value = True
+        app.query_one("#mmsis", Input).value = "123456781"
         app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
         app.query_one("#season-end", Input).value = "2026-11-02 07:00:00"
         app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
@@ -63,7 +66,7 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         await pilot.click("#continue")
         await pilot.pause()
         assert output.is_file()
-        assert "Wrote 1 trip" in str(app.query_one("#status", Static).render())
+        assert "Wrote 2 trip" in str(app.query_one("#status", Static).render())
         await pilot.click("#reset")
         assert not app.query_one("#inspect", Button).disabled
 
@@ -72,7 +75,7 @@ async def test_tui_shows_invalid_preferences(tmp_path):
     config = tmp_path / "broken.toml"
     config.write_text("invalid = [", encoding="utf-8")
     app = VesselTripsApp(config)
-    async with app.run_test(size=(120, 45)) as pilot:
+    async with app.run_test(size=(120, 60)) as pilot:
         await pilot.pause(0.7)
         assert "Could not load preferences" in str(app.query_one("#status", Static).render())
         assert config.read_text(encoding="utf-8") == "invalid = ["
@@ -90,7 +93,7 @@ async def test_quit_after_review_without_export(tmp_path, monkeypatch):
     output_dir = tmp_path / "OUTPUT"
     output = output_dir / "trips.parquet"
     app = VesselTripsApp(config)
-    async with app.run_test(size=(120, 45)) as pilot:
+    async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
         assert app.query_one("#output-dir", Input).placeholder == (
             "Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT"
@@ -106,10 +109,42 @@ async def test_quit_after_review_without_export(tmp_path, monkeypatch):
     assert not output.exists()
 
 
+async def test_unfiltered_export_requires_confirmation(tmp_path):
+    root = tmp_path / "input"
+    root.mkdir()
+    (root / "data.csv").write_text(
+        "MMSI,Type of ship,Latitude (DD.ddd),Longitude (DDD.ddd),Date time stamp\n"
+        "123456780,70,0,0,2026-01-01 00:00:00\n"
+        "123456781,90,10,10,2026-01-01 00:00:00\n",
+        encoding="utf-8",
+    )
+    output_dir = tmp_path / "out"
+    app = VesselTripsApp(tmp_path / "config.toml")
+    async with app.run_test(size=(120, 60)) as pilot:
+        app.query_one("#input-root", Input).value = str(root)
+        app.query_one("#output-dir", Input).value = str(output_dir)
+        app.query_one("#include-ship-types", Checkbox).value = False
+        app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
+        app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
+        app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
+        await pilot.click("#inspect")
+        await pilot.pause()
+
+        await pilot.click("#continue")
+        assert "all vessel types" in str(app.screen.query_one("#confirm-message", Static).render())
+        await pilot.click("#cancel-all")
+        assert not (output_dir / "trips.parquet").exists()
+
+        await pilot.click("#continue")
+        await pilot.click("#confirm-all")
+        await pilot.pause()
+        assert "Wrote 2 trip" in str(app.query_one("#status", Static).render())
+
+
 async def test_preferences_save_valid_edits_even_with_an_invalid_threshold(tmp_path):
     config = tmp_path / "config.toml"
     app = VesselTripsApp(config)
-    async with app.run_test(size=(120, 45)) as pilot:
+    async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#output-dir", Input).value = r"C:\new\data"
         app.query_one("#season-start", Input).value = "2026-05-01 07:00:00"
         app.query_one("#season-end", Input).value = "2026-12-01 07:00:00"
@@ -126,7 +161,7 @@ async def test_preferences_save_valid_edits_even_with_an_invalid_threshold(tmp_p
 async def test_other_preference_edits_do_not_persist_season_defaults(tmp_path):
     config = tmp_path / "config.toml"
     app = VesselTripsApp(config)
-    async with app.run_test(size=(120, 45)) as pilot:
+    async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#meters", Input).value = "15000"
         await pilot.pause(0.7)
         prefs = load_preferences(config)
@@ -143,7 +178,7 @@ async def test_tui_restores_saved_first_period_end(tmp_path):
         season_end="2026-12-01 07:00:00",
     ))
     app = VesselTripsApp(config)
-    async with app.run_test(size=(120, 45)):
+    async with app.run_test(size=(120, 60)):
         assert app.query_one("#first-period-end", Input).value == "2026-06-15 07:00:00"
         assert app.query_one("#season-start", Input).value == "2026-05-01 07:00:00"
         assert app.query_one("#season-end", Input).value == "2026-12-01 07:00:00"
@@ -172,7 +207,7 @@ def test_valid_reporting_dates_across_years():
 
 async def test_tui_reporting_date_defaults_and_validation(tmp_path):
     app = VesselTripsApp(tmp_path / "config.toml")
-    async with app.run_test(size=(120, 45)) as pilot:
+    async with app.run_test(size=(120, 60)) as pilot:
         year = datetime.now().year
         assert app.query_one("#season-start", Input).value == f"{year}-06-01 07:00:00"
         assert app.query_one("#season-end", Input).value == f"{year}-11-01 07:00:00"

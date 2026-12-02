@@ -109,10 +109,47 @@ def test_explicit_mmsi_bypasses_ship_type_and_distance_boundary(tmp_path, analys
     analysis.inspect(tmp_path)
     analysis.connection.execute("LOAD spatial; SET geometry_always_xy=true")
     distance = analysis.connection.execute("SELECT ST_Distance_Spheroid(ST_Point(0,0), ST_Point(1,0))").fetchone()[0]
-    assert analysis.export(tmp_path / "equal.parquet", [123456782], 60, distance) == 1
-    assert analysis.export(tmp_path / "less.parquet", [123456782], 60, distance - 0.001) == 2
+    assert analysis.export(
+        tmp_path / "equal.parquet", [123456782], 60, distance,
+        include_ship_types=False, include_mmsis=True,
+    ) == 1
+    assert analysis.export(
+        tmp_path / "less.parquet", [123456782], 60, distance - 0.001,
+        include_ship_types=False, include_mmsis=True,
+    ) == 2
     with pytest.raises(ValueError, match="No valid points"):
-        analysis.export(tmp_path / "none.parquet", [], 60, 20000)
+        analysis.export(
+            tmp_path / "none.parquet", [123456780], 60, 20000,
+                include_ship_types=False, include_mmsis=True,
+        )
+
+
+def test_export_unions_ship_types_and_selected_mmsis(tmp_path, analysis):
+    write_csv(tmp_path / "input.csv", [
+        ["123456780", "[31] Towing", 0, 0, "2026-01-01 00:00:00"],
+        ["123456781", "[70] Cargo", 10, 10, "2026-01-01 00:00:00"],
+        ["123456782", "[70] Cargo", 20, 20, "2026-01-01 00:00:00"],
+    ])
+    analysis.inspect(tmp_path)
+    output = tmp_path / "union.parquet"
+    assert analysis.export(
+        output, [123456781], 60, 20000, include_ship_types=True, include_mmsis=True,
+    ) == 2
+    assert analysis.connection.execute(
+        "SELECT mmsi FROM read_parquet(?) ORDER BY mmsi", [str(output)]
+    ).fetchall() == [("123456780",), ("123456781",)]
+
+
+def test_export_without_filters_includes_all_vessel_types(tmp_path, analysis):
+    write_csv(tmp_path / "input.csv", [
+        ["123456780", "[70] Cargo", 0, 0, "2026-01-01 00:00:00"],
+        ["123456781", "[90] Other", 10, 10, "2026-01-01 00:00:00"],
+    ])
+    analysis.inspect(tmp_path)
+    output = tmp_path / "all.parquet"
+    assert analysis.export(
+        output, [], 60, 20000, include_ship_types=False, include_mmsis=False,
+    ) == 2
 
 
 def test_validation_and_missing_inputs(tmp_path, analysis):
