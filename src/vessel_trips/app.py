@@ -52,6 +52,23 @@ def describe_coverage(coverage: Coverage) -> str:
     return "\n".join(lines)
 
 
+def backup_existing_output(output: Path) -> None:
+    try:
+        modified = output.stat().st_mtime
+    except FileNotFoundError:
+        return
+    if not output.is_file():
+        raise ValueError(f"Cannot back up {output}: it is not a file.")
+
+    timestamp = datetime.fromtimestamp(modified).strftime("%Y-%m-%d_%H-%M-%S")
+    backup = output.with_name(f"{output.name}.{timestamp}.bak")
+    sequence = 1
+    while backup.exists():
+        backup = output.with_name(f"{output.name}.{timestamp}.{sequence}.bak")
+        sequence += 1
+    output.rename(backup)
+
+
 class ConfirmAllVesselsScreen(ModalScreen[bool]):
     CSS = """
     ConfirmAllVesselsScreen { align: center middle; }
@@ -265,9 +282,6 @@ class VesselTripsApp(App):
                 raise ValueError("Enter an input data root.")
             output_dir = self.output_directory()
             output_dir.mkdir(parents=True, exist_ok=True)
-            output = output_dir / "trips.parquet"
-            if output.exists():
-                raise ValueError("trips.parquet already exists in the output directory.")
         except (ValueError, OSError) as error:
             self.set_status(str(error))
             return
@@ -315,6 +329,7 @@ class VesselTripsApp(App):
         self.set_status("Creating trips and writing GeoParquet...")
         try:
             output = self.output_directory() / "trips.parquet"
+            backup_existing_output(output)
             count = await asyncio.to_thread(
                 self.analysis.export, output,
                 parse_mmsis(self.input_value("mmsis")) if include_mmsis else [],

@@ -46,6 +46,11 @@ async def test_tui_inspect_continue_and_save(tmp_path):
     config = tmp_path / "config.toml"
     output_dir = tmp_path / "out"
     output = output_dir / "trips.parquet"
+    output_dir.mkdir()
+    output.write_bytes(b"previous trips")
+    timestamp = datetime.fromtimestamp(output.stat().st_mtime).strftime("%Y-%m-%d_%H-%M-%S")
+    backup = output.with_name(f"{output.name}.{timestamp}.bak")
+    backup.write_bytes(b"older backup")
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
@@ -61,6 +66,7 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         await pilot.pause()
         assert not app.query_one("#continue", Button).disabled
         assert output_dir.is_dir()
+        assert output.read_bytes() == b"previous trips"
         assert "2026-01-01 00:01:00" in str(app.query_one("#coverage", Static).render())
         assert load_preferences(config).max_minutes == 15
         assert load_preferences(config).first_period_end == "2026-01-15 00:00:00"
@@ -71,6 +77,8 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         await pilot.click("#continue")
         await pilot.pause()
         assert output.is_file()
+        assert backup.read_bytes() == b"older backup"
+        assert output.with_name(f"{backup.stem}.1.bak").read_bytes() == b"previous trips"
         assert "Wrote 2 trip" in str(app.query_one("#status", Static).render())
         await pilot.click("#reset")
         assert not app.query_one("#inspect", Button).disabled
