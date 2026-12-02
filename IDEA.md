@@ -14,6 +14,7 @@ Ask the user to provide needed paths:
 - a list of MMSI's if they want to filter that way. Otherwise, all vessels where 'Type of ship' is 31,32, or 52 will be used.
 - season start and end dates and times (UTC); default should be June 1 07:00:00 to Nov 1 07:00:00 of the system's current year.
 - end date and time of the first bi-weekly reporting period; no default provided for this, but whatever the user provides should be checked that it is later than the start of the season. 
+- [x] path to their zones shapefile (must end with .shp)
 
 The paths should be persisted somewhere, so that users don't have to provide them every time. A config file perhaps? toml? Saved paths should be loaded on start if they exist, and updated if the user changes the path in the tui.
 

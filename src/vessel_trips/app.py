@@ -88,7 +88,7 @@ class VesselTripsApp(App):
     Input { margin-bottom: 1; }
     Horizontal { height: auto; margin: 1 0; }
     Button { margin-right: 1; }
-    #status { height: auto; color: $warning; }
+    #status, #zones-shp-warning { height: auto; color: $warning; }
     #coverage { height: auto; margin: 1 0; }
     """
 
@@ -111,6 +111,8 @@ class VesselTripsApp(App):
         self.last_values = {
             "input-root": self.prefs.input_root,
             "output-dir": self.prefs.output_dir,
+            "zones-shp-path": self.prefs.zones_shp_path,
+            "mmsis": self.prefs.mmsis,
             "minutes": str(self.prefs.max_minutes),
             "meters": str(self.prefs.max_meters),
             "first-period-end": self.prefs.first_period_end,
@@ -129,10 +131,23 @@ class VesselTripsApp(App):
                 placeholder="Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT",
                 id="output-dir",
             )
+            yield Label("Zones shapefile path (.shp)")
+            yield Input(
+                self.prefs.zones_shp_path,
+                placeholder="Path to zones shapefile ending in .shp",
+                id="zones-shp-path",
+            )
+            yield Static(
+                ""
+                if Path(self.prefs.zones_shp_path.strip()).suffix.lower() == ".shp"
+                else "Warning: zones shapefile path should end in .shp.",
+                id="zones-shp-warning",
+                markup=False,
+            )
             yield Checkbox("Include ship types 31, 32, and 52", value=True, id="include-ship-types")
             yield Checkbox("Include specified MMSIs", id="include-mmsis")
             yield Label("MMSIs (comma, semicolon, or space separated)")
-            yield Input(placeholder="Required when including specified MMSIs", id="mmsis")
+            yield Input(self.prefs.mmsis, placeholder="Required when including specified MMSIs", id="mmsis")
             yield Label("Season start (UTC, YYYY-MM-DD HH:MM:SS)")
             yield Input(self.prefs.season_start or self.default_season_start, id="season-start")
             yield Label("Season end (UTC, YYYY-MM-DD HH:MM:SS)")
@@ -190,6 +205,8 @@ class VesselTripsApp(App):
                 if "season-end" in self.edited_season_fields
                 else self.prefs.season_end
             ),
+            self.input_value("zones-shp-path"),
+            self.input_value("mmsis"),
         )
 
     def persist(self, strict: bool = True) -> None:
@@ -201,6 +218,13 @@ class VesselTripsApp(App):
     @on(Input.Changed)
     def input_changed(self, event: Input.Changed) -> None:
         identifier = event.input.id
+        if identifier == "zones-shp-path":
+            warning = (
+                ""
+                if Path(event.value.strip()).suffix.lower() == ".shp"
+                else "Warning: zones shapefile path should end in .shp."
+            )
+            self.query_one("#zones-shp-warning", Static).update(warning)
         if identifier not in self.last_values or self.last_values[identifier] == event.value:
             return
         self.last_values[identifier] = event.value

@@ -18,6 +18,8 @@ def test_preferences_roundtrip_windows_paths(tmp_path):
         "2026-06-15 07:00:00",
         "2026-06-01 07:00:00",
         "2026-11-01 07:00:00",
+        r"C:\Users\Name\zones.shp",
+        "123456780, 123456781",
     )
     save_preferences(path, prefs)
     assert load_preferences(path) == prefs
@@ -48,6 +50,7 @@ async def test_tui_inspect_continue_and_save(tmp_path):
     async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
         app.query_one("#output-dir", Input).value = str(output_dir)
+        app.query_one("#zones-shp-path", Input).value = str(tmp_path / "zones.shp")
         app.query_one("#include-mmsis", Checkbox).value = True
         app.query_one("#mmsis", Input).value = "123456781"
         app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
@@ -63,6 +66,8 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         assert load_preferences(config).first_period_end == "2026-01-15 00:00:00"
         assert load_preferences(config).season_start == "2026-01-01 00:00:00"
         assert load_preferences(config).season_end == "2026-11-02 07:00:00"
+        assert load_preferences(config).zones_shp_path == str(tmp_path / "zones.shp")
+        assert load_preferences(config).mmsis == "123456781"
         await pilot.click("#continue")
         await pilot.pause()
         assert output.is_file()
@@ -95,6 +100,7 @@ async def test_quit_after_review_without_export(tmp_path, monkeypatch):
     app = VesselTripsApp(config)
     async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
+        app.query_one("#zones-shp-path", Input).value = str(tmp_path / "zones.shp")
         assert app.query_one("#output-dir", Input).placeholder == (
             "Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT"
         )
@@ -123,6 +129,7 @@ async def test_unfiltered_export_requires_confirmation(tmp_path):
     async with app.run_test(size=(120, 60)) as pilot:
         app.query_one("#input-root", Input).value = str(root)
         app.query_one("#output-dir", Input).value = str(output_dir)
+        app.query_one("#zones-shp-path", Input).value = str(tmp_path / "zones.shp")
         app.query_one("#include-ship-types", Checkbox).value = False
         app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
         app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
@@ -139,6 +146,39 @@ async def test_unfiltered_export_requires_confirmation(tmp_path):
         await pilot.click("#confirm-all")
         await pilot.pause()
         assert "Wrote 2 trip" in str(app.query_one("#status", Static).render())
+
+
+async def test_tui_warns_when_zones_shapefile_path_does_not_end_in_shp(tmp_path):
+    root = tmp_path / "input"
+    root.mkdir()
+    (root / "data.csv").write_text(
+        "MMSI,Type of ship,Latitude (DD.ddd),Longitude (DDD.ddd),Date time stamp\n"
+        "123456780,31,0,0,2026-01-01 00:00:00\n", encoding="utf-8"
+    )
+    app = VesselTripsApp(tmp_path / "config.toml")
+    async with app.run_test(size=(120, 60)) as pilot:
+        app.query_one("#input-root", Input).value = str(root)
+        app.query_one("#season-start", Input).value = "2026-01-01 00:00:00"
+        app.query_one("#season-end", Input).value = "2026-11-01 07:00:00"
+        app.query_one("#first-period-end", Input).value = "2026-01-15 00:00:00"
+
+        warning = app.query_one("#zones-shp-warning", Static)
+        assert "should end in .shp" in str(warning.render())
+
+        app.query_one("#zones-shp-path", Input).value = str(tmp_path / "zones.geojson")
+        await pilot.pause()
+        assert "should end in .shp" in str(warning.render())
+
+        app.query_one("#zones-shp-path", Input).value = str(tmp_path / "zones.SHP")
+        await pilot.pause()
+        assert str(warning.render()).strip() == ""
+
+        app.query_one("#zones-shp-path", Input).value = str(tmp_path / "zones.geojson")
+        await pilot.pause()
+        assert "should end in .shp" in str(warning.render())
+        await pilot.click("#inspect")
+        await pilot.pause()
+        assert not app.query_one("#continue", Button).disabled
 
 
 async def test_preferences_save_valid_edits_even_with_an_invalid_threshold(tmp_path):
@@ -168,6 +208,20 @@ async def test_other_preference_edits_do_not_persist_season_defaults(tmp_path):
         assert prefs.max_meters == 15000
         assert prefs.season_start == ""
         assert prefs.season_end == ""
+
+
+async def test_tui_persists_and_restores_mmsis_input(tmp_path):
+    config = tmp_path / "config.toml"
+    saved_mmsis = "123456780, 123456781"
+    app = VesselTripsApp(config)
+    async with app.run_test(size=(120, 60)) as pilot:
+        app.query_one("#mmsis", Input).value = saved_mmsis
+        await pilot.pause(0.7)
+        assert load_preferences(config).mmsis == saved_mmsis
+
+    restored_app = VesselTripsApp(config)
+    async with restored_app.run_test(size=(120, 60)):
+        assert restored_app.query_one("#mmsis", Input).value == saved_mmsis
 
 
 async def test_tui_restores_saved_first_period_end(tmp_path):

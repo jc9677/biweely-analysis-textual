@@ -18,6 +18,8 @@ class Preferences:
     first_period_end: str = ""
     season_start: str = ""
     season_end: str = ""
+    zones_shp_path: str = ""
+    mmsis: str = ""
 
 
 def config_path() -> Path:
@@ -47,8 +49,10 @@ def load_preferences(path: Path) -> Preferences:
         or not isinstance(prefs.first_period_end, str)
         or not isinstance(prefs.season_start, str)
         or not isinstance(prefs.season_end, str)
+        or not isinstance(prefs.zones_shp_path, str)
+        or not isinstance(prefs.mmsis, str)
     ):
-        raise ValueError("Saved paths and reporting dates must be strings.")
+        raise ValueError("Saved paths, MMSIs, and reporting dates must be strings.")
     for value in (prefs.max_minutes, prefs.max_meters):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise ValueError("Saved thresholds must be finite non-negative numbers.")
@@ -65,6 +69,8 @@ def save_preferences(path: Path, prefs: Preferences) -> None:
         f"first_period_end = {json.dumps(prefs.first_period_end, ensure_ascii=False)}\n"
         f"season_start = {json.dumps(prefs.season_start, ensure_ascii=False)}\n"
         f"season_end = {json.dumps(prefs.season_end, ensure_ascii=False)}\n"
+        f"zones_shp_path = {json.dumps(prefs.zones_shp_path, ensure_ascii=False)}\n"
+        f"mmsis = {json.dumps(prefs.mmsis, ensure_ascii=False)}\n"
     )
     temporary_path = None
     try:
