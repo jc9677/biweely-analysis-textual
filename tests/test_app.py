@@ -2,6 +2,7 @@ import csv
 from datetime import datetime
 
 import pytest
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 from textual.widgets import Button, Checkbox, Input, Static, TabbedContent
@@ -115,6 +116,47 @@ async def test_track_processing_tab_summarizes_trips_parquet(tmp_path):
         assert "Columns: trip_id, mmsi" in summary
         assert f"Size: {output.stat().st_size:,} bytes" in summary
         assert "Last modified:" in summary
+
+
+async def test_track_processing_validates_zones_geometry_type(tmp_path):
+    zones_paths = {
+        epsg: tmp_path / f"zones-{epsg}.shp"
+        for epsg in ("3005", "4326")
+    }
+    connection = duckdb.connect()
+    try:
+        connection.execute("LOAD spatial")
+        connection.execute("SET geometry_always_xy=true")
+        for epsg, path in zones_paths.items():
+            connection.execute(
+                f"""COPY (
+                       SELECT ST_Transform(ST_Point(0, 0), 'EPSG:4326', 'EPSG:{epsg}') AS geom
+                   )
+                   TO ? WITH (FORMAT GDAL, DRIVER 'ESRI Shapefile', SRS 'EPSG:{epsg}')""",
+                [str(path)],
+            )
+    finally:
+        connection.close()
+
+    config = tmp_path / "config.toml"
+    save_preferences(config, Preferences(zones_shp_path=str(zones_paths["3005"])))
+    app = VesselTripsApp(config)
+    async with app.run_test(size=(120, 60)) as pilot:
+        app.query_one("#workflow-tabs", TabbedContent).active = "track-processing"
+        await pilot.pause()
+        await pilot.click("#validate-zones")
+        await pilot.pause()
+        status = str(app.query_one("#zones-validation-status", Static).render())
+        assert "Zones shapefile is valid" in status
+        assert "GEOMETRY('EPSG:3005')" in status
+
+        app.query_one("#zones-shp-path", Input).value = str(zones_paths["4326"])
+        await pilot.pause()
+        await pilot.click("#validate-zones")
+        await pilot.pause()
+        status = str(app.query_one("#zones-validation-status", Static).render())
+        assert "must be GEOMETRY('EPSG:3005')" in status
+        assert "GEOMETRY('EPSG:4326')" in status
 
 
 async def test_tui_shows_invalid_preferences(tmp_path):

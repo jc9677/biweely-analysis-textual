@@ -71,6 +71,24 @@ def backup_existing_output(output: Path) -> None:
     output.rename(backup)
 
 
+def zones_geometry_type(zones_shp_path: str) -> list[tuple[str]]:
+    connection = duckdb.connect()
+    try:
+        connection.execute("INSTALL spatial")
+        connection.execute("LOAD spatial")
+        return connection.execute(
+            """SELECT column_type
+               FROM (
+                   DESCRIBE SELECT * FROM ST_Read(?)
+               )
+               WHERE column_name = 'geom'
+               LIMIT 1""",
+            [zones_shp_path],
+        ).fetchall()
+    finally:
+        connection.close()
+
+
 class ConfirmAllVesselsScreen(ModalScreen[bool]):
     CSS = """
     ConfirmAllVesselsScreen { align: center middle; }
@@ -110,6 +128,7 @@ class VesselTripsApp(App):
     #status, #zones-shp-warning { height: auto; color: $warning; }
     #coverage { height: auto; margin: 1 0; }
     #track-summary { height: auto; }
+    #zones-validation-status { height: auto; }
     """
 
     def __init__(self, preferences_path: Path | None = None) -> None:
@@ -189,6 +208,8 @@ class VesselTripsApp(App):
                     yield Static("", id="coverage", markup=False)
             with TabPane("Track processing", id="track-processing"):
                 with VerticalScroll(id="track-content"):
+                    yield Button("Validate zones shapefile", id="validate-zones", variant="primary")
+                    yield Static("", id="zones-validation-status", markup=False)
                     yield Static("", id="track-summary", markup=False)
         yield Footer()
 
@@ -221,6 +242,33 @@ class VesselTripsApp(App):
                 f"Size: {file_info.st_size:,} bytes\n"
                 f"Last modified: {modified}"
             )
+
+    @on(Button.Pressed, "#validate-zones")
+    async def validate_zones(self) -> None:
+        zones_shp_path = self.input_value("zones-shp-path").strip()
+        status = self.query_one("#zones-validation-status", Static)
+        if not zones_shp_path:
+            status.update("Enter a path to the zones shapefile in 'Create tracks'.")
+            return
+
+        button = self.query_one("#validate-zones", Button)
+        button.disabled = True
+        status.update("Validating zones shapefile...")
+        try:
+            geometry_type = await asyncio.to_thread(zones_geometry_type, zones_shp_path)
+        except (duckdb.Error, OSError, ValueError) as error:
+            status.update(f"Could not validate zones shapefile: {error}")
+        else:
+            expected = [("GEOMETRY('EPSG:3005')",)]
+            if geometry_type == expected:
+                status.update("Zones shapefile is valid: GEOMETRY('EPSG:3005').")
+            else:
+                status.update(
+                    "Zones shapefile geometry type must be GEOMETRY('EPSG:3005'). "
+                    f"Found: {geometry_type!r}."
+                )
+        finally:
+            button.disabled = False
 
     def preferences_from_inputs(self, strict: bool = True) -> Preferences:
         def threshold(identifier: str, previous: float) -> float:
