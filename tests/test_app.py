@@ -2,7 +2,9 @@ import csv
 from datetime import datetime
 
 import pytest
-from textual.widgets import Button, Checkbox, Input, Static
+import pyarrow as pa
+import pyarrow.parquet as pq
+from textual.widgets import Button, Checkbox, Input, Static, TabbedContent
 
 from vessel_trips.app import VesselTripsApp, validate_reporting_dates
 from vessel_trips.config import Preferences, load_preferences, save_preferences
@@ -82,6 +84,37 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         assert "Wrote 2 trip" in str(app.query_one("#status", Static).render())
         await pilot.click("#reset")
         assert not app.query_one("#inspect", Button).disabled
+
+
+async def test_track_processing_tab_summarizes_trips_parquet(tmp_path):
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    config = tmp_path / "config.toml"
+    save_preferences(config, Preferences(output_dir=str(output_dir)))
+    app = VesselTripsApp(config)
+
+    async with app.run_test(size=(120, 60)) as pilot:
+        tabs = app.query_one("#workflow-tabs", TabbedContent)
+        assert tabs.active == "create-tracks"
+
+        tabs.active = "track-processing"
+        await pilot.pause()
+        summary = str(app.query_one("#track-summary", Static).render())
+        assert "trips.parquet not found in output directory" in summary
+        assert "Use 'Create tracks'" in summary
+
+        output = output_dir / "trips.parquet"
+        pq.write_table(pa.table({"trip_id": ["a", "b"], "mmsi": ["123456789", "987654321"]}), output)
+        tabs.active = "create-tracks"
+        await pilot.pause()
+        tabs.active = "track-processing"
+        await pilot.pause()
+
+        summary = str(app.query_one("#track-summary", Static).render())
+        assert "Trips: 2" in summary
+        assert "Columns: trip_id, mmsi" in summary
+        assert f"Size: {output.stat().st_size:,} bytes" in summary
+        assert "Last modified:" in summary
 
 
 async def test_tui_shows_invalid_preferences(tmp_path):

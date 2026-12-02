@@ -6,11 +6,13 @@ from pathlib import Path
 import tomllib
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 from textual import on
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, Static
+from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, Static, TabbedContent, TabPane
 
 from .analysis import Analysis, Coverage, parse_mmsis, validate_thresholds
 from .config import Preferences, config_path, load_preferences, save_preferences
@@ -101,12 +103,13 @@ class VesselTripsApp(App):
     TITLE = "Vessel trip analysis"
     CSS = """
     Screen { layout: vertical; }
-    #content { padding: 1 2; }
+    #content, #track-content { padding: 1 2; }
     Input { margin-bottom: 1; }
     Horizontal { height: auto; margin: 1 0; }
     Button { margin-right: 1; }
     #status, #zones-shp-warning { height: auto; color: $warning; }
     #coverage { height: auto; margin: 1 0; }
+    #track-summary { height: auto; }
     """
 
     def __init__(self, preferences_path: Path | None = None) -> None:
@@ -139,49 +142,54 @@ class VesselTripsApp(App):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with VerticalScroll(id="content"):
-            yield Label("Input data root (CSV files are searched recursively)")
-            yield Input(self.prefs.input_root, placeholder="Directory containing CSV files", id="input-root")
-            yield Label("Output directory")
-            yield Input(
-                self.prefs.output_dir,
-                placeholder="Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT",
-                id="output-dir",
-            )
-            yield Label("Zones shapefile path (.shp)")
-            yield Input(
-                self.prefs.zones_shp_path,
-                placeholder="Path to zones shapefile ending in .shp",
-                id="zones-shp-path",
-            )
-            yield Static(
-                ""
-                if Path(self.prefs.zones_shp_path.strip()).suffix.lower() == ".shp"
-                else "Warning: zones shapefile path should end in .shp.",
-                id="zones-shp-warning",
-                markup=False,
-            )
-            yield Checkbox("Include ship types 31, 32, and 52", value=True, id="include-ship-types")
-            yield Checkbox("Include specified MMSIs", id="include-mmsis")
-            yield Label("MMSIs (comma, semicolon, or space separated)")
-            yield Input(self.prefs.mmsis, placeholder="Required when including specified MMSIs", id="mmsis")
-            yield Label("Season start (UTC, YYYY-MM-DD HH:MM:SS)")
-            yield Input(self.prefs.season_start or self.default_season_start, id="season-start")
-            yield Label("Season end (UTC, YYYY-MM-DD HH:MM:SS)")
-            yield Input(self.prefs.season_end or self.default_season_end, id="season-end")
-            yield Label("First bi-weekly reporting period end (UTC, YYYY-MM-DD HH:MM:SS)")
-            yield Input(self.prefs.first_period_end, placeholder="Required", id="first-period-end")
-            yield Label("Break after more than this many minutes")
-            yield Input(str(self.prefs.max_minutes), id="minutes")
-            yield Label("Break after more than this many meters")
-            yield Input(str(self.prefs.max_meters), id="meters")
-            with Horizontal():
-                yield Button("Inspect data", id="inspect", variant="primary")
-                yield Button("Continue", id="continue", variant="success", disabled=True)
-                yield Button("Start over", id="reset", disabled=True)
-                yield Button("Quit", id="quit")
-            yield Static(self.config_error, id="status", markup=False)
-            yield Static("", id="coverage", markup=False)
+        with TabbedContent(initial="create-tracks", id="workflow-tabs"):
+            with TabPane("Create tracks", id="create-tracks"):
+                with VerticalScroll(id="content"):
+                    yield Label("Input data root (CSV files are searched recursively)")
+                    yield Input(self.prefs.input_root, placeholder="Directory containing CSV files", id="input-root")
+                    yield Label("Output directory")
+                    yield Input(
+                        self.prefs.output_dir,
+                        placeholder="Output directory. Will be created if it doesn't exist. Leave blank for .\\OUTPUT",
+                        id="output-dir",
+                    )
+                    yield Label("Zones shapefile path (.shp)")
+                    yield Input(
+                        self.prefs.zones_shp_path,
+                        placeholder="Path to zones shapefile ending in .shp",
+                        id="zones-shp-path",
+                    )
+                    yield Static(
+                        ""
+                        if Path(self.prefs.zones_shp_path.strip()).suffix.lower() == ".shp"
+                        else "Warning: zones shapefile path should end in .shp.",
+                        id="zones-shp-warning",
+                        markup=False,
+                    )
+                    yield Checkbox("Include ship types 31, 32, and 52", value=True, id="include-ship-types")
+                    yield Checkbox("Include specified MMSIs", id="include-mmsis")
+                    yield Label("MMSIs (comma, semicolon, or space separated)")
+                    yield Input(self.prefs.mmsis, placeholder="Required when including specified MMSIs", id="mmsis")
+                    yield Label("Season start (UTC, YYYY-MM-DD HH:MM:SS)")
+                    yield Input(self.prefs.season_start or self.default_season_start, id="season-start")
+                    yield Label("Season end (UTC, YYYY-MM-DD HH:MM:SS)")
+                    yield Input(self.prefs.season_end or self.default_season_end, id="season-end")
+                    yield Label("First bi-weekly reporting period end (UTC, YYYY-MM-DD HH:MM:SS)")
+                    yield Input(self.prefs.first_period_end, placeholder="Required", id="first-period-end")
+                    yield Label("Break after more than this many minutes")
+                    yield Input(str(self.prefs.max_minutes), id="minutes")
+                    yield Label("Break after more than this many meters")
+                    yield Input(str(self.prefs.max_meters), id="meters")
+                    with Horizontal():
+                        yield Button("Inspect data", id="inspect", variant="primary")
+                        yield Button("Continue", id="continue", variant="success", disabled=True)
+                        yield Button("Start over", id="reset", disabled=True)
+                        yield Button("Quit", id="quit")
+                    yield Static(self.config_error, id="status", markup=False)
+                    yield Static("", id="coverage", markup=False)
+            with TabPane("Track processing", id="track-processing"):
+                with VerticalScroll(id="track-content"):
+                    yield Static("", id="track-summary", markup=False)
         yield Footer()
 
     def set_status(self, message: str) -> None:
@@ -191,7 +199,28 @@ class VesselTripsApp(App):
         return self.query_one(f"#{identifier}", Input).value
 
     def output_directory(self) -> Path:
-        return Path(self.prefs.output_dir.strip() or "OUTPUT")
+        return Path(self.input_value("output-dir").strip() or "OUTPUT")
+
+    def update_track_summary(self) -> None:
+        output = self.output_directory() / "trips.parquet"
+        summary = self.query_one("#track-summary", Static)
+        try:
+            metadata = pq.read_metadata(output)
+            file_info = output.stat()
+        except FileNotFoundError:
+            summary.update("trips.parquet not found in output directory. Use 'Create tracks'.")
+        except (OSError, pa.ArrowException) as error:
+            summary.update(f"Could not read trips.parquet: {error}")
+        else:
+            modified = datetime.fromtimestamp(file_info.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            columns = ", ".join(metadata.schema.names)
+            summary.update(
+                f"File: {output}\n"
+                f"Trips: {metadata.num_rows:,}\n"
+                f"Columns: {columns}\n"
+                f"Size: {file_info.st_size:,} bytes\n"
+                f"Last modified: {modified}"
+            )
 
     def preferences_from_inputs(self, strict: bool = True) -> Preferences:
         def threshold(identifier: str, previous: float) -> float:
@@ -343,6 +372,7 @@ class VesselTripsApp(App):
             self.query_one("#continue", Button).disabled = False
         else:
             self.set_status(f"Wrote {count} trip(s) to {output}")
+            self.update_track_summary()
         self.query_one("#reset", Button).disabled = False
         self.query_one("#quit", Button).disabled = False
 
@@ -356,6 +386,10 @@ class VesselTripsApp(App):
         self.query_one("#reset", Button).disabled = True
         self.query_one("#coverage", Static).update("")
         self.set_status("")
+
+    @on(TabbedContent.TabActivated, "#workflow-tabs")
+    def tab_activated(self) -> None:
+        self.update_track_summary()
 
     @on(Button.Pressed, "#quit")
     def quit_app(self) -> None:

@@ -15,6 +15,8 @@ The first trip export installs DuckDB's spatial extension using DuckDB's normal 
 
 ## Workflow
 
+The application separates trip creation and later track processing into the **Create tracks** and **Track processing** tabs. Track processing currently summarizes `trips.parquet` from the configured output directory.
+
 1. Enter the input directory, output directory, and optionally a list of nine-digit MMSIs separated by commas, semicolons, or whitespace. Windows paths such as `C:\AIS\data` can be entered directly. The output directory is created if it does not exist; leaving it blank uses `.\OUTPUT` in the current working directory. Trip data is written to `trips.parquet` inside it. Before a new export, any existing `trips.parquet` is moved to a `.bak` file named with its last-modified timestamp.
 2. Enter the season start and end and the first bi-weekly reporting period end as UTC dates and times in `YYYY-MM-DD HH:MM:SS` format. Season defaults are June 1 at 07:00:00 and November 1 at 07:00:00 of the system's current year. The reporting period end has no default and must be later than the season start; the season end must also be later than the start. These fields are collected and validated but do not yet filter the data or generate reporting periods. Changes to these dates are saved between runs and override the season defaults.
 3. Set the trip-break thresholds in minutes and meters. Defaults are 60 minutes and 20,000 meters. Paths, the MMSI list, and valid thresholds are saved as user preferences as they are edited. Preferences are stored in `%APPDATA%\vessel-trip-analysis\config.toml` on Windows and `$XDG_CONFIG_HOME/vessel-trip-analysis/config.toml` (or `~/.config/vessel-trip-analysis/config.toml`) elsewhere.
