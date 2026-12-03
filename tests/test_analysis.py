@@ -256,14 +256,44 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
         0.0,
         0.0,
     )
+    processed_rows = analysis.connection.execute(
+        """SELECT trip_id, zone, len_km, aoi_start_time, aoi_end_time, ST_AsText(geometry)
+           FROM read_parquet(?)
+           ORDER BY trip_id, zone""",
+        [str(tmp_path / "trip_zone_tracks.parquet")],
+    ).fetchall()
+    assert len(processed_rows) == 2
+    assert processed_rows[0][:5] == (
+        "123456780_20260101_000000",
+        "Zone A",
+        pytest.approx(4, abs=0.01),
+        datetime(2026, 1, 1, 0, 5),
+        datetime(2026, 1, 1, 0, 45),
+    )
+    assert processed_rows[0][5].startswith(("LINESTRING", "MULTILINESTRING", "GEOMETRYCOLLECTION"))
+    assert processed_rows[1][:5] == (
+        "123456780_20260101_000000",
+        "Zone B",
+        pytest.approx(4, abs=0.01),
+        datetime(2026, 1, 1, 0, 5),
+        datetime(2026, 1, 1, 0, 45),
+    )
+    assert processed_rows[1][5].startswith(("LINESTRING", "MULTILINESTRING", "GEOMETRYCOLLECTION"))
     unordered = tmp_path / "unordered.parquet"
     analysis.connection.execute(
         "COPY (SELECT * FROM read_parquet(?) ORDER BY trip_id DESC, point_order DESC) TO ? (FORMAT PARQUET)",
         [str(tmp_path / "trips_points.parquet"), str(unordered)],
     )
+    invalid_tracks = tmp_path / "invalid_tracks.parquet"
     with pytest.raises(ValueError, match="ordered by trip_id and point_order"):
-        clip_tracks(unordered, zones_path, tmp_path / "invalid_summary.parquet")
+        clip_tracks(
+            unordered,
+            zones_path,
+            tmp_path / "invalid_summary.parquet",
+            invalid_tracks,
+        )
     assert not (tmp_path / "invalid_summary.parquet").exists()
+    assert not invalid_tracks.exists()
 
 
 def test_clip_tracks_with_complex_zone_under_memory_limit(tmp_path, monkeypatch):
@@ -304,9 +334,16 @@ def test_clip_tracks_with_complex_zone_under_memory_limit(tmp_path, monkeypatch)
 
     monkeypatch.setattr("vessel_trips.analysis.duckdb.connect", limited_connect)
     output = tmp_path / "summary.parquet"
-    assert clip_tracks(tmp_path / "points.parquet", tmp_path / "zones.shp", output) == 100
+    tracks_output = tmp_path / "tracks.parquet"
+    assert clip_tracks(
+        tmp_path / "points.parquet",
+        tmp_path / "zones.shp",
+        output,
+        tracks_output,
+    ) == 100
     with connect() as verify:
         assert verify.execute("SELECT count(*) FROM read_parquet(?)", [str(output)]).fetchone()[0] == 100
+        assert verify.execute("SELECT count(*) FROM read_parquet(?)", [str(tracks_output)]).fetchone()[0] == 100
 
 
 def test_directory_read_errors_are_reported(tmp_path, analysis, monkeypatch):

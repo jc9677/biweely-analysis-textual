@@ -306,7 +306,12 @@ class Analysis:
         return count
 
 
-def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
+def clip_tracks(
+    points_path: Path,
+    zones_path: Path,
+    output_path: Path,
+    geometry_output_path: Path | None = None,
+) -> int:
     if not points_path.is_file():
         raise ValueError(f"Trip points file not found: {points_path}. Use 'Create tracks' first.")
     if not zones_path.is_file():
@@ -315,6 +320,13 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
         raise ValueError("Clipped tracks output path must end in .parquet.")
     if not output_path.parent.is_dir():
         raise ValueError("Output directory must already exist.")
+    geometry_output_path = (
+        geometry_output_path or output_path.with_name("trip_zone_tracks.parquet")
+    )
+    if geometry_output_path.suffix.lower() != ".parquet":
+        raise ValueError("Clipped track geometry output path must end in .parquet.")
+    if geometry_output_path.resolve() == output_path.resolve():
+        raise ValueError("Summary and clipped track geometry must use different output paths.")
 
     connection = duckdb.connect()
     try:
@@ -391,7 +403,7 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
         connection.execute(
             """CREATE TEMP TABLE batch_zone_km (
                    trip_id VARCHAR, zone_name VARCHAR, distance_km DOUBLE,
-                   aoi_start_time TIMESTAMP, aoi_end_time TIMESTAMP
+                   aoi_start_time TIMESTAMP, aoi_end_time TIMESTAMP, geometry GEOMETRY
                )"""
         )
         previous_point = None
@@ -463,7 +475,8 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
                                   greatest(
                                       ST_Distance(start_geom, ST_StartPoint(part.geom)),
                                       ST_Distance(start_geom, ST_EndPoint(part.geom))
-                                  ) / segment_length)
+                                  ) / segment_length),
+                              ST_Union_Agg(part.geom)
                        FROM (
                            SELECT segment.trip_id, zone.zone_name, segment.start_time, segment.end_time,
                                   segment.start_geom, segment.segment_length,
@@ -491,7 +504,8 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
         )
         connection.execute(
             """CREATE TEMP TABLE zone_km AS
-               SELECT trip_id, zone_name, sum(distance_km) AS distance_km
+               SELECT trip_id, zone_name, sum(distance_km) AS distance_km,
+                      ST_Union_Agg(geometry) AS geometry
                FROM batch_zone_km
                GROUP BY trip_id, zone_name"""
         )
@@ -509,14 +523,26 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
                             GROUP BY trips.trip_id, aoi.aoi_start_time, aoi.aoi_end_time
                             ORDER BY trips.trip_id"""
         trip_count = connection.execute("SELECT count(*) FROM aoi_times").fetchone()[0]
-        output_path.touch(exist_ok=False)
+        processed_tracks_query = """SELECT zone.trip_id, zone.zone_name AS zone,
+                                           zone.distance_km AS len_km,
+                                           aoi.aoi_start_time, aoi.aoi_end_time,
+                                           ST_SetCRS(zone.geometry, 'EPSG:3005') AS geometry
+                                    FROM zone_km AS zone
+                                    JOIN aoi_times AS aoi USING (trip_id)
+                                    ORDER BY zone.trip_id, zone.zone_name"""
+        _reserve_outputs([output_path, geometry_output_path])
         try:
             connection.execute(
                 f"COPY ({summary_query}) TO ? (FORMAT PARQUET)",
                 [*zone_names, str(output_path)],
             )
+            connection.execute(
+                f"COPY ({processed_tracks_query}) TO ? (FORMAT PARQUET)",
+                [str(geometry_output_path)],
+            )
         except (duckdb.Error, OSError, ValueError):
             output_path.unlink(missing_ok=True)
+            geometry_output_path.unlink(missing_ok=True)
             raise
         return trip_count
     finally:

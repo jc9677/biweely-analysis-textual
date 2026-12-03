@@ -279,6 +279,7 @@ class VesselTripsApp(App):
         output_dir = self.output_directory()
         points_path = output_dir / "trips_points.parquet"
         output_path = output_dir / "trip_zone_summary.parquet"
+        geometry_output_path = output_dir / "trip_zone_tracks.parquet"
         status = self.query_one("#clip-status", Static)
         if not zones_path_text:
             status.update("Enter a path to the zones shapefile in 'Create tracks'.")
@@ -293,17 +294,20 @@ class VesselTripsApp(App):
         status.update("Clipping tracks to the zones...")
         try:
             backup_existing_output(output_path)
+            backup_existing_output(geometry_output_path)
             trip_count = await asyncio.to_thread(
                 clip_tracks,
                 points_path,
                 zones_path,
                 output_path,
+                geometry_output_path,
             )
         except (duckdb.Error, pa.ArrowException, OSError, ValueError) as error:
             status.update(f"Could not clip tracks: {error}")
         else:
             status.update(
-                f"Wrote AOI times and zone distances for {trip_count:,} trip(s) to {output_path}."
+                f"Wrote AOI times and zone distances for {trip_count:,} trip(s) to "
+                f"{output_path} and {geometry_output_path}."
             )
         finally:
             button.disabled = False

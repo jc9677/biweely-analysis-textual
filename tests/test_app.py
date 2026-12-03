@@ -173,10 +173,11 @@ async def test_track_processing_clip_button_writes_summary(tmp_path, monkeypatch
         Preferences(output_dir=str(output_dir), zones_shp_path=str(zones_path)),
     )
 
-    def fake_clip_tracks(points, zones, output):
+    def fake_clip_tracks(points, zones, output, tracks_output):
         assert points == points_path
         assert zones == zones_path
         output.write_bytes(b"summary")
+        tracks_output.write_bytes(b"tracks")
         return 3
 
     monkeypatch.setattr("vessel_trips.app.clip_tracks", fake_clip_tracks)
@@ -190,6 +191,7 @@ async def test_track_processing_clip_button_writes_summary(tmp_path, monkeypatch
             app.query_one("#clip-status", Static).render()
         )
     assert (output_dir / "trip_zone_summary.parquet").read_bytes() == b"summary"
+    assert (output_dir / "trip_zone_tracks.parquet").read_bytes() == b"tracks"
 
 
 async def test_track_processing_clip_button_reports_missing_points(tmp_path):
