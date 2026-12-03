@@ -4,8 +4,9 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+import duckdb
 
-from vessel_trips.analysis import Analysis, Gap, parse_mmsis
+from vessel_trips.analysis import Analysis, Gap, clip_tracks, parse_mmsis
 
 
 HEADER = ["MMSI", "Type of ship", "Latitude (DD.ddd)", "Longitude (DDD.ddd)", "Date time stamp"]
@@ -82,6 +83,15 @@ def test_export_filters_splits_and_produces_geoparquet(tmp_path, analysis):
     analysis.inspect(tmp_path)
     output = tmp_path / "trips.parquet"
     assert analysis.export(output, [], 60, 20000) == 5
+    points = tmp_path / "trips_points.parquet"
+    assert points.is_file()
+    assert analysis.connection.execute(
+        "SELECT trip_id, point_order FROM read_parquet(?) ORDER BY trip_id, point_order",
+        [str(points)],
+    ).fetchall()[:2] == [
+        ("012345678_20260101_000000", 1),
+        ("012345678_20260101_000000", 2),
+    ]
     rows = analysis.connection.execute(
         "SELECT trip_id, mmsi, point_count, ST_AsText(geometry) FROM read_parquet(?) ORDER BY trip_id",
         [str(output)],
@@ -164,6 +174,74 @@ def test_validation_and_missing_inputs(tmp_path, analysis):
         analysis.inspect(tmp_path)
     with pytest.raises(ValueError, match="thresholds"):
         analysis.export(tmp_path / "out.parquet", [], float("nan"), 1)
+
+
+def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, analysis):
+    spatial = duckdb.connect()
+    try:
+        spatial.execute("LOAD spatial; SET geometry_always_xy=true")
+        x0, y0 = spatial.execute(
+            """SELECT ST_X(projected), ST_Y(projected)
+               FROM (SELECT ST_Transform(ST_Point(-123, 49), 'EPSG:4326', 'EPSG:3005') AS projected)"""
+        ).fetchone()
+        zones_path = tmp_path / "zones.shp"
+        spatial.execute(
+            """COPY (
+                   SELECT 'Zone A' AS "DESC_",
+                          ST_SetCRS(ST_MakeEnvelope(?, ?, ?, ?), 'EPSG:3005') AS geom
+                   UNION ALL
+                   SELECT 'Zone B' AS "DESC_",
+                          ST_SetCRS(ST_MakeEnvelope(?, ?, ?, ?), 'EPSG:3005') AS geom
+               )
+               TO ? WITH (FORMAT GDAL, DRIVER 'ESRI Shapefile', SRS 'EPSG:3005')""",
+            [
+                x0, y0 - 500, x0 + 2000, y0 + 500,
+                x0 + 2000, y0 - 500, x0 + 4000, y0 + 500,
+                str(zones_path),
+            ],
+        )
+        track_coordinates = [
+            spatial.execute(
+                """SELECT ST_X(geographic), ST_Y(geographic)
+                   FROM (
+                       SELECT ST_Transform(
+                           ST_SetCRS(ST_Point(?, ?), 'EPSG:3005'),
+                           'EPSG:4326'
+                       ) AS geographic
+                   )""",
+                [x0 + offset, y0],
+            ).fetchone()
+            for offset in (-1000, 1000, 3000, 5000, 1000, -1000)
+        ]
+    finally:
+        spatial.close()
+
+    write_csv(tmp_path / "input.csv", [
+        ["123456780", "[31] Towing", lat, lon, f"2026-01-01 00:{index * 10:02d}:00"]
+        for index, (lon, lat) in enumerate(track_coordinates)
+    ] + [["123456781", "[31] Towing", 49, -120, "2026-01-01 00:00:00"]])
+    analysis.inspect(tmp_path)
+    trips_path = tmp_path / "trips.parquet"
+    assert analysis.export(trips_path, [], 60, 20000) == 2
+
+    summary_path = tmp_path / "trip_zone_summary.parquet"
+    assert clip_tracks(tmp_path / "trips_points.parquet", zones_path, summary_path) == 2
+    rows = analysis.connection.execute(
+        "SELECT * FROM read_parquet(?) ORDER BY trip_id", [str(summary_path)]
+    ).fetchall()
+    row = rows[0]
+    assert row[0] == "123456780_20260101_000000"
+    assert row[1] == datetime(2026, 1, 1, 0, 5)
+    assert row[2] == datetime(2026, 1, 1, 0, 45)
+    assert row[3] == pytest.approx(4, abs=0.01)
+    assert row[4] == pytest.approx(4, abs=0.01)
+    assert rows[1] == (
+        "123456781_20260101_000000",
+        None,
+        None,
+        0.0,
+        0.0,
+    )
 
 
 def test_directory_read_errors_are_reported(tmp_path, analysis, monkeypatch):

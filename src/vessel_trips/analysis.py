@@ -54,6 +54,23 @@ def without_trailing_separators(path: Path) -> Path:
     return Path(trimmed)
 
 
+def _reserve_outputs(paths: list[Path]) -> None:
+    created = []
+    try:
+        for path in paths:
+            with path.open("xb"):
+                pass
+            created.append(path)
+    except OSError:
+        for path in created:
+            path.unlink()
+        raise
+
+
+def _quote_identifier(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
 class Analysis:
     def __init__(self) -> None:
         self.connection = duckdb.connect()
@@ -173,6 +190,7 @@ class Analysis:
         meters: float,
         include_ship_types: bool = True,
         include_mmsis: bool = False,
+        points_output: Path | None = None,
     ) -> int:
         validate_thresholds(minutes, meters)
         if output.suffix.lower() != ".parquet":
@@ -181,9 +199,14 @@ class Analysis:
             raise ValueError("Output directory must already exist.")
         if include_mmsis and not mmsis:
             raise ValueError("Enter at least one MMSI or turn off the MMSI filter.")
+        points_output = points_output or output.with_name(f"{output.stem}_points.parquet")
+        if points_output.suffix.lower() != ".parquet":
+            raise ValueError("Trip points output path must end in .parquet.")
+        if output.resolve() == points_output.resolve():
+            raise ValueError("Trips and trip points must use different output paths.")
         self.connection.execute("INSTALL spatial; LOAD spatial; SET geometry_always_xy=true")
         self.connection.execute(
-            """CREATE OR REPLACE TEMP TABLE trips AS
+            """CREATE OR REPLACE TEMP TABLE trip_points AS
                WITH valid AS (
                    SELECT mmsi_text AS mmsi, timestamp, latitude, longitude
                    FROM points
@@ -219,33 +242,233 @@ class Analysis:
                    ) AS trip_number
                    FROM breaks
                ), aggregated AS (
-                   SELECT mmsi, trip_number, min(timestamp) AS start_time, max(timestamp) AS end_time,
-                          count(*) AS point_count,
-                          list(ST_Point(longitude, latitude) ORDER BY timestamp, latitude, longitude) AS vertices
+                  SELECT mmsi, trip_number, min(timestamp) AS start_time, max(timestamp) AS end_time
                    FROM grouped GROUP BY mmsi, trip_number
                ), named AS (
                    SELECT *, CAST(mmsi AS VARCHAR) || '_' || strftime(start_time, '%Y%m%d_%H%M%S') AS base_id
                    FROM aggregated
+               ), identified AS (
+                   SELECT *,
+                          base_id || CASE
+                              WHEN row_number() OVER (PARTITION BY base_id ORDER BY trip_number) = 1
+                              THEN '' ELSE '_' || CAST(row_number() OVER (PARTITION BY base_id ORDER BY trip_number) AS VARCHAR)
+                          END AS trip_id
+                   FROM named
                )
-               SELECT base_id || CASE WHEN row_number() OVER (PARTITION BY base_id ORDER BY trip_number) = 1
-                                      THEN '' ELSE '_' || CAST(row_number() OVER (PARTITION BY base_id ORDER BY trip_number) AS VARCHAR) END AS trip_id,
-                      mmsi, start_time, end_time, point_count,
-                      ST_SetCRS(CASE WHEN point_count = 1 THEN vertices[1] ELSE ST_MakeLine(vertices) END, 'OGC:CRS84') AS geometry
-               FROM named""",
+               SELECT identified.trip_id, grouped.mmsi, grouped.timestamp, grouped.latitude, grouped.longitude,
+                      grouped.trip_number,
+                      row_number() OVER (
+                          PARTITION BY grouped.mmsi, grouped.trip_number
+                          ORDER BY grouped.timestamp, grouped.latitude, grouped.longitude
+                      ) AS point_order
+               FROM grouped
+               JOIN identified USING (mmsi, trip_number)""",
             [include_ship_types, include_mmsis, mmsis, include_ship_types, include_mmsis, minutes, meters],
+        )
+        self.connection.execute(
+            """CREATE OR REPLACE TEMP TABLE trips AS
+               WITH aggregated AS (
+                   SELECT trip_id, mmsi, min(timestamp) AS start_time, max(timestamp) AS end_time,
+                          count(*) AS point_count,
+                          list(ST_Point(longitude, latitude) ORDER BY timestamp, latitude, longitude) AS vertices
+                   FROM trip_points
+                   GROUP BY trip_id, mmsi
+               )
+               SELECT trip_id, mmsi, start_time, end_time, point_count,
+                      ST_SetCRS(CASE WHEN point_count = 1 THEN vertices[1] ELSE ST_MakeLine(vertices) END, 'OGC:CRS84') AS geometry
+               FROM aggregated"""
         )
         count = self.connection.execute("SELECT count(*) FROM trips").fetchone()[0]
         if not count:
             raise ValueError("No valid points matched the selected vessels; no output was written.")
 
-        # Claim the destination exclusively so existing user data is never overwritten.
-        with output.open("xb"):
-            pass
-        completed = False
+        _reserve_outputs([output, points_output])
         try:
             self.connection.execute("COPY (SELECT * FROM trips ORDER BY mmsi, start_time, trip_id) TO ? (FORMAT PARQUET)", [str(output)])
-            completed = True
-        finally:
-            if not completed:
-                os.unlink(output)
+            self.connection.execute(
+                """COPY (
+                       SELECT trip_id, point_order, timestamp, longitude, latitude
+                       FROM trip_points
+                       ORDER BY trip_id, point_order
+                   ) TO ? (FORMAT PARQUET)""",
+                [str(points_output)],
+            )
+        except (duckdb.Error, OSError, ValueError):
+            output.unlink(missing_ok=True)
+            points_output.unlink(missing_ok=True)
+            raise
         return count
+
+
+def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
+    if not points_path.is_file():
+        raise ValueError(f"Trip points file not found: {points_path}. Use 'Create tracks' first.")
+    if not zones_path.is_file():
+        raise ValueError(f"Zones shapefile not found: {zones_path}")
+    if output_path.suffix.lower() != ".parquet":
+        raise ValueError("Clipped tracks output path must end in .parquet.")
+    if not output_path.parent.is_dir():
+        raise ValueError("Output directory must already exist.")
+
+    connection = duckdb.connect()
+    try:
+        connection.execute("INSTALL spatial; LOAD spatial; SET geometry_always_xy=true")
+        zones_description = connection.execute(
+            "DESCRIBE SELECT * FROM ST_Read(?)", [str(zones_path)]
+        ).fetchall()
+        zone_columns = {row[0] for row in zones_description}
+        if "geom" not in zone_columns or "DESC_" not in zone_columns:
+            raise ValueError("Zones shapefile must contain 'geom' and 'DESC_' columns.")
+        geom_type = next(row[1] for row in zones_description if row[0] == "geom")
+        if geom_type != "GEOMETRY('EPSG:3005')":
+            raise ValueError(
+                "Zones shapefile geometry must be GEOMETRY('EPSG:3005'); "
+                f"found {geom_type!r}."
+            )
+
+        point_columns = {
+            row[0]
+            for row in connection.execute(
+                "DESCRIBE SELECT * FROM read_parquet(?)", [str(points_path)]
+            ).fetchall()
+        }
+        required_point_columns = {"trip_id", "point_order", "timestamp", "longitude", "latitude"}
+        missing_point_columns = sorted(required_point_columns - point_columns)
+        if missing_point_columns:
+            raise ValueError(
+                "Trip points file is missing required columns: " + ", ".join(missing_point_columns)
+            )
+
+        connection.execute(
+            """CREATE TEMP TABLE source_zones AS
+               SELECT trim(CAST("DESC_" AS VARCHAR)) AS zone_name, geom
+               FROM ST_Read(?)""",
+            [str(zones_path)],
+        )
+        invalid_zones = connection.execute(
+            """SELECT count(*)
+               FROM source_zones
+               WHERE zone_name IS NULL OR zone_name = '' OR geom IS NULL
+                  OR ST_IsEmpty(geom) OR NOT ST_IsValid(geom)
+                  OR ST_GeometryType(geom) NOT IN ('POLYGON', 'MULTIPOLYGON')"""
+        ).fetchone()[0]
+        if invalid_zones:
+            raise ValueError(
+                f"Zones shapefile contains {invalid_zones} feature(s) with missing names or invalid polygon geometry."
+            )
+        zone_names = [
+            row[0] for row in connection.execute(
+                "SELECT DISTINCT zone_name FROM source_zones ORDER BY zone_name"
+            ).fetchall()
+        ]
+        if not zone_names:
+            raise ValueError("Zones shapefile contains no zone polygons.")
+        if len({name.casefold() for name in zone_names}) != len(zone_names):
+            raise ValueError("Zone names in 'DESC_' must be unique regardless of letter case.")
+
+        connection.execute(
+            """CREATE TEMP TABLE clip_zones AS
+               SELECT zone_name, ST_Union_Agg(geom) AS geom
+               FROM source_zones
+               GROUP BY zone_name"""
+        )
+        connection.execute(
+            """CREATE TEMP TABLE aoi AS
+               SELECT ST_Union_Agg(geom) AS geom
+               FROM clip_zones"""
+        )
+        connection.execute(
+            """CREATE TEMP TABLE projected_points AS
+               SELECT trip_id, point_order, "timestamp" AS point_time,
+                      ST_Transform(ST_Point(longitude, latitude), 'EPSG:4326', 'EPSG:3005') AS geom
+               FROM read_parquet(?)""",
+            [str(points_path)],
+        )
+        connection.execute(
+            """CREATE TEMP TABLE clip_segments AS
+               WITH previous_points AS (
+                   SELECT *,
+                          lag(point_time) OVER trip_order AS start_time,
+                          lag(geom) OVER trip_order AS start_geom
+                   FROM projected_points
+                   WINDOW trip_order AS (PARTITION BY trip_id ORDER BY point_order)
+               )
+               SELECT trip_id, start_time, point_time AS end_time, start_geom,
+                      ST_MakeLine(start_geom, geom) AS geom,
+                      ST_Length(ST_MakeLine(start_geom, geom)) AS segment_length
+               FROM previous_points
+               WHERE start_geom IS NOT NULL AND ST_Distance(start_geom, geom) > 0"""
+        )
+        connection.execute(
+            """CREATE TEMP TABLE aoi_parts AS
+               SELECT segment.trip_id,
+                      segment.start_time + (segment.end_time - segment.start_time) *
+                          least(
+                              ST_Distance(segment.start_geom, ST_StartPoint(part.geom)),
+                              ST_Distance(segment.start_geom, ST_EndPoint(part.geom))
+                          ) / segment.segment_length AS aoi_start_time,
+                      segment.start_time + (segment.end_time - segment.start_time) *
+                          greatest(
+                              ST_Distance(segment.start_geom, ST_StartPoint(part.geom)),
+                              ST_Distance(segment.start_geom, ST_EndPoint(part.geom))
+                          ) / segment.segment_length AS aoi_end_time
+               FROM clip_segments AS segment
+               CROSS JOIN aoi
+               CROSS JOIN UNNEST(ST_Dump(ST_Intersection(segment.geom, aoi.geom))) AS dumped(part)
+               WHERE ST_GeometryType(part.geom) = 'LINESTRING'
+                 AND ST_Length(part.geom) > 0"""
+        )
+        connection.execute(
+            """CREATE TEMP TABLE aoi_times AS
+               SELECT trip_id, min(aoi_start_time) AS aoi_start_time, max(aoi_end_time) AS aoi_end_time
+               FROM (
+                   SELECT trip_id, aoi_start_time, aoi_end_time FROM aoi_parts
+                   UNION ALL
+                   SELECT point.trip_id, point.point_time, point.point_time
+                   FROM projected_points AS point
+                   CROSS JOIN aoi
+                   WHERE ST_Intersects(point.geom, aoi.geom)
+               )
+               GROUP BY trip_id"""
+        )
+        connection.execute(
+            """CREATE TEMP TABLE zone_km AS
+               SELECT trip_id, zone_name, sum(part_length) / 1000.0 AS distance_km
+               FROM (
+                   SELECT segment.trip_id, zone.zone_name, ST_Length(part.geom) AS part_length
+                   FROM clip_segments AS segment
+                   JOIN clip_zones AS zone ON ST_Intersects(segment.geom, zone.geom)
+                   CROSS JOIN UNNEST(ST_Dump(ST_Intersection(segment.geom, zone.geom))) AS dumped(part)
+                   WHERE ST_GeometryType(part.geom) = 'LINESTRING'
+                     AND ST_Length(part.geom) > 0
+               )
+               GROUP BY trip_id, zone_name"""
+        )
+
+        zone_columns_sql = ", ".join(
+            f"coalesce(sum(zone.distance_km) FILTER (WHERE zone.zone_name = ?), 0.0) "
+            f"AS {_quote_identifier(name + '_km')}"
+            for name in zone_names
+        )
+        summary_query = f"""SELECT trips.trip_id, aoi.aoi_start_time, aoi.aoi_end_time,
+                                   {zone_columns_sql}
+                            FROM (SELECT DISTINCT trip_id FROM projected_points) AS trips
+                            LEFT JOIN aoi_times AS aoi USING (trip_id)
+                            LEFT JOIN zone_km AS zone USING (trip_id)
+                            GROUP BY trips.trip_id, aoi.aoi_start_time, aoi.aoi_end_time
+                            ORDER BY trips.trip_id"""
+        trip_count = connection.execute(
+            "SELECT count(DISTINCT trip_id) FROM projected_points"
+        ).fetchone()[0]
+        output_path.touch(exist_ok=False)
+        try:
+            connection.execute(
+                f"COPY ({summary_query}) TO ? (FORMAT PARQUET)",
+                [*zone_names, str(output_path)],
+            )
+        except (duckdb.Error, OSError, ValueError):
+            output_path.unlink(missing_ok=True)
+            raise
+        return trip_count
+    finally:
+        connection.close()

@@ -159,6 +159,56 @@ async def test_track_processing_validates_zones_geometry_type(tmp_path):
         assert "GEOMETRY('EPSG:4326')" in status
 
 
+async def test_track_processing_clip_button_writes_summary(tmp_path, monkeypatch):
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    points_path = output_dir / "trips_points.parquet"
+    points_path.touch()
+    zones_path = tmp_path / "zones.shp"
+    zones_path.touch()
+    config = tmp_path / "config.toml"
+    save_preferences(
+        config,
+        Preferences(output_dir=str(output_dir), zones_shp_path=str(zones_path)),
+    )
+
+    def fake_clip_tracks(points, zones, output):
+        assert points == points_path
+        assert zones == zones_path
+        output.write_bytes(b"summary")
+        return 3
+
+    monkeypatch.setattr("vessel_trips.app.clip_tracks", fake_clip_tracks)
+    app = VesselTripsApp(config)
+    async with app.run_test(size=(120, 60)) as pilot:
+        app.query_one("#workflow-tabs", TabbedContent).active = "track-processing"
+        await pilot.pause()
+        await pilot.click("#clip-tracks")
+        await pilot.pause()
+        assert "Wrote AOI times and zone distances for 3 trip(s)" in str(
+            app.query_one("#clip-status", Static).render()
+        )
+    assert (output_dir / "trip_zone_summary.parquet").read_bytes() == b"summary"
+
+
+async def test_track_processing_clip_button_reports_missing_points(tmp_path):
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    zones_path = tmp_path / "zones.shp"
+    save_preferences(
+        tmp_path / "config.toml",
+        Preferences(output_dir=str(output_dir), zones_shp_path=str(zones_path)),
+    )
+    app = VesselTripsApp(tmp_path / "config.toml")
+
+    async with app.run_test(size=(120, 60)) as pilot:
+        app.query_one("#workflow-tabs", TabbedContent).active = "track-processing"
+        await pilot.pause()
+        await pilot.click("#clip-tracks")
+        status = str(app.query_one("#clip-status", Static).render())
+        assert status == "Trip points not found. Use 'Create tracks' first."
+
+
 async def test_tui_shows_invalid_preferences(tmp_path):
     config = tmp_path / "broken.toml"
     config.write_text("invalid = [", encoding="utf-8")

@@ -14,7 +14,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, Static, TabbedContent, TabPane
 
-from .analysis import Analysis, Coverage, parse_mmsis, validate_thresholds
+from .analysis import Analysis, Coverage, clip_tracks, parse_mmsis, validate_thresholds
 from .config import Preferences, config_path, load_preferences, save_preferences
 
 
@@ -129,6 +129,7 @@ class VesselTripsApp(App):
     #coverage { height: auto; margin: 1 0; }
     #track-summary { height: auto; }
     #zones-validation-status { height: auto; }
+    #clip-status { height: auto; color: $warning; }
     """
 
     def __init__(self, preferences_path: Path | None = None) -> None:
@@ -210,6 +211,8 @@ class VesselTripsApp(App):
                 with VerticalScroll(id="track-content"):
                     yield Button("Validate zones shapefile", id="validate-zones", variant="primary")
                     yield Static("", id="zones-validation-status", markup=False)
+                    yield Button("Clip tracks", id="clip-tracks", variant="success")
+                    yield Static("", id="clip-status", markup=False)
                     yield Static("", id="track-summary", markup=False)
         yield Footer()
 
@@ -267,6 +270,41 @@ class VesselTripsApp(App):
                     "Zones shapefile geometry type must be GEOMETRY('EPSG:3005'). "
                     f"Found: {geometry_type!r}."
                 )
+        finally:
+            button.disabled = False
+
+    @on(Button.Pressed, "#clip-tracks")
+    async def process_tracks(self) -> None:
+        zones_path_text = self.input_value("zones-shp-path").strip()
+        output_dir = self.output_directory()
+        points_path = output_dir / "trips_points.parquet"
+        output_path = output_dir / "trip_zone_summary.parquet"
+        status = self.query_one("#clip-status", Static)
+        if not zones_path_text:
+            status.update("Enter a path to the zones shapefile in 'Create tracks'.")
+            return
+        if not points_path.is_file():
+            status.update("Trip points not found. Use 'Create tracks' first.")
+            return
+        zones_path = Path(zones_path_text)
+
+        button = self.query_one("#clip-tracks", Button)
+        button.disabled = True
+        status.update("Clipping tracks to the zones...")
+        try:
+            backup_existing_output(output_path)
+            trip_count = await asyncio.to_thread(
+                clip_tracks,
+                points_path,
+                zones_path,
+                output_path,
+            )
+        except (duckdb.Error, OSError, ValueError) as error:
+            status.update(f"Could not clip tracks: {error}")
+        else:
+            status.update(
+                f"Wrote AOI times and zone distances for {trip_count:,} trip(s) to {output_path}."
+            )
         finally:
             button.disabled = False
 
@@ -406,7 +444,9 @@ class VesselTripsApp(App):
         self.set_status("Creating trips and writing GeoParquet...")
         try:
             output = self.output_directory() / "trips.parquet"
+            points_output = output.with_name(f"{output.stem}_points.parquet")
             backup_existing_output(output)
+            backup_existing_output(points_output)
             count = await asyncio.to_thread(
                 self.analysis.export, output,
                 parse_mmsis(self.input_value("mmsis")) if include_mmsis else [],
@@ -414,6 +454,7 @@ class VesselTripsApp(App):
                 self.prefs.max_meters,
                 include_ship_types,
                 include_mmsis,
+                points_output,
             )
         except (duckdb.Error, OSError, ValueError) as error:
             self.set_status(f"Could not create trips: {error}")
