@@ -26,6 +26,8 @@ The application separates trip creation and later track processing into the **Cr
 
 The configured time and distance thresholds are intended to split separate trips/transits. Accordingly, if one trip enters and leaves the AOI multiple times, the summary records its first AOI entry and last AOI exit as that trip's transit interval.
 
+Clipping processes the ordered `trips_points.parquet` in batches sized to limit geometry intermediates; the last point of each batch is carried forward so boundary-spanning segments are preserved. DuckDB may still use temporary disk space for the final per-trip summary.
+
 Points are ordered by timestamp for each MMSI, with latitude and longitude used to break ties. A new trip starts when the elapsed time **exceeds** the minute threshold or the WGS84 spheroidal distance **exceeds** the meter threshold. The output contains `trip_id`, `mmsi` (text, preserving leading zeros), `start_time`, `end_time`, `point_count`, and `geometry` in longitude/latitude (OGC:CRS84). Multi-point trips are LineStrings; a one-point trip is a Point. IDs normally take the form `MMSI_yyyymmdd_hhmmss`; when multiple trips start in the same second for an MMSI, `_2`, `_3`, etc. are appended to keep IDs unique.
 
 ## Tests

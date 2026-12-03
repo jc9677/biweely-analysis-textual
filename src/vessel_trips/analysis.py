@@ -8,6 +8,12 @@ from datetime import datetime
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+
+_CLIP_BATCH_SIZE = 8_192
+_CLIP_GEOMETRY_BUDGET = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -312,7 +318,7 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
 
     connection = duckdb.connect()
     try:
-        connection.execute("INSTALL spatial; LOAD spatial; SET geometry_always_xy=true")
+        connection.execute("INSTALL spatial; LOAD spatial; SET geometry_always_xy=true; SET threads=1")
         zones_description = connection.execute(
             "DESCRIBE SELECT * FROM ST_Read(?)", [str(zones_path)]
         ).fetchall()
@@ -372,76 +378,121 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
                FROM source_zones
                GROUP BY zone_name"""
         )
+        zone_bytes = connection.execute(
+            "SELECT sum(octet_length(ST_AsWKB(geom))) FROM clip_zones"
+        ).fetchone()[0]
+        batch_size = min(_CLIP_BATCH_SIZE, max(1, _CLIP_GEOMETRY_BUDGET // zone_bytes))
+        connection.execute("DROP TABLE source_zones")
         connection.execute(
-            """CREATE TEMP TABLE aoi AS
-               SELECT ST_Union_Agg(geom) AS geom
-               FROM clip_zones"""
+            """CREATE TEMP TABLE batch_times (
+                   trip_id VARCHAR, aoi_start_time TIMESTAMP, aoi_end_time TIMESTAMP
+               )"""
         )
         connection.execute(
-            """CREATE TEMP TABLE projected_points AS
-               SELECT trip_id, point_order, "timestamp" AS point_time,
-                      ST_Transform(ST_Point(longitude, latitude), 'EPSG:4326', 'EPSG:3005') AS geom
-               FROM read_parquet(?)""",
-            [str(points_path)],
+            """CREATE TEMP TABLE batch_zone_km (
+                   trip_id VARCHAR, zone_name VARCHAR, distance_km DOUBLE,
+                   aoi_start_time TIMESTAMP, aoi_end_time TIMESTAMP
+               )"""
         )
-        connection.execute(
-            """CREATE TEMP TABLE clip_segments AS
-               WITH previous_points AS (
-                   SELECT *,
-                          lag(point_time) OVER trip_order AS start_time,
-                          lag(geom) OVER trip_order AS start_geom
-                   FROM projected_points
-                   WINDOW trip_order AS (PARTITION BY trip_id ORDER BY point_order)
-               )
-               SELECT trip_id, start_time, point_time AS end_time, start_geom,
-                      ST_MakeLine(start_geom, geom) AS geom,
-                      ST_Length(ST_MakeLine(start_geom, geom)) AS segment_length
-               FROM previous_points
-               WHERE start_geom IS NOT NULL AND ST_Distance(start_geom, geom) > 0"""
-        )
-        connection.execute(
-            """CREATE TEMP TABLE aoi_parts AS
-               SELECT segment.trip_id,
-                      segment.start_time + (segment.end_time - segment.start_time) *
-                          least(
-                              ST_Distance(segment.start_geom, ST_StartPoint(part.geom)),
-                              ST_Distance(segment.start_geom, ST_EndPoint(part.geom))
-                          ) / segment.segment_length AS aoi_start_time,
-                      segment.start_time + (segment.end_time - segment.start_time) *
-                          greatest(
-                              ST_Distance(segment.start_geom, ST_StartPoint(part.geom)),
-                              ST_Distance(segment.start_geom, ST_EndPoint(part.geom))
-                          ) / segment.segment_length AS aoi_end_time
-               FROM clip_segments AS segment
-               CROSS JOIN aoi
-               CROSS JOIN UNNEST(ST_Dump(ST_Intersection(segment.geom, aoi.geom))) AS dumped(part)
-               WHERE ST_GeometryType(part.geom) = 'LINESTRING'
-                 AND ST_Length(part.geom) > 0"""
-        )
+        previous_point = None
+        parquet = pq.ParquetFile(points_path)
+        for batch in parquet.iter_batches(
+            batch_size=batch_size,
+            columns=["trip_id", "point_order", "timestamp", "longitude", "latitude"],
+            use_threads=False,
+        ):
+            batches = [batch] if previous_point is None else [previous_point, batch]
+            connection.register("clip_input", pa.Table.from_batches(batches))
+            try:
+                out_of_order = connection.execute(
+                    """SELECT count(*) FROM (
+                           SELECT trip_id, point_order,
+                                  lag(trip_id) OVER () AS previous_trip,
+                                  lag(point_order) OVER () AS previous_order
+                           FROM clip_input
+                       )
+                       WHERE trip_id IS NULL OR point_order IS NULL
+                          OR previous_trip > trip_id
+                          OR (previous_trip = trip_id AND previous_order >= point_order)"""
+                ).fetchall()[0][0]
+                if out_of_order:
+                    raise ValueError(
+                        "Trip points must be ordered by trip_id and point_order. Use 'Create tracks' again."
+                    )
+
+                connection.execute(
+                    """CREATE OR REPLACE TEMP TABLE projected_points AS
+                       SELECT trip_id, point_order, "timestamp" AS point_time,
+                              ST_Transform(ST_Point(longitude, latitude), 'EPSG:4326', 'EPSG:3005') AS geom
+                       FROM clip_input"""
+                )
+                connection.execute(
+                    """CREATE OR REPLACE TEMP TABLE clip_segments AS
+                       WITH previous_points AS (
+                           SELECT *,
+                                  lag(point_time) OVER trip_order AS start_time,
+                                  lag(geom) OVER trip_order AS start_geom
+                           FROM projected_points
+                           WINDOW trip_order AS (PARTITION BY trip_id ORDER BY point_order)
+                       )
+                       SELECT trip_id, start_time, point_time AS end_time, start_geom,
+                              ST_MakeLine(start_geom, geom) AS geom,
+                              ST_Distance(start_geom, geom) AS segment_length
+                       FROM previous_points
+                       WHERE start_geom IS NOT NULL AND ST_Distance(start_geom, geom) > 0"""
+                )
+                connection.execute(
+                    """INSERT INTO batch_times
+                       SELECT DISTINCT trip_id, NULL, NULL FROM projected_points
+                       UNION ALL
+                       SELECT point.trip_id, min(point.point_time), max(point.point_time)
+                       FROM projected_points AS point
+                       JOIN clip_zones AS zone ON ST_Intersects(point.geom, zone.geom)
+                       GROUP BY point.trip_id"""
+                )
+                # Projection UNNEST avoids DuckDB's geometry-heavy lateral/delimiter hash join.
+                connection.execute(
+                    """INSERT INTO batch_zone_km
+                       SELECT trip_id, zone_name, sum(ST_Length(part.geom)) / 1000.0,
+                              min(start_time + (end_time - start_time) *
+                                  least(
+                                      ST_Distance(start_geom, ST_StartPoint(part.geom)),
+                                      ST_Distance(start_geom, ST_EndPoint(part.geom))
+                                  ) / segment_length),
+                              max(start_time + (end_time - start_time) *
+                                  greatest(
+                                      ST_Distance(start_geom, ST_StartPoint(part.geom)),
+                                      ST_Distance(start_geom, ST_EndPoint(part.geom))
+                                  ) / segment_length)
+                       FROM (
+                           SELECT segment.trip_id, zone.zone_name, segment.start_time, segment.end_time,
+                                  segment.start_geom, segment.segment_length,
+                                  UNNEST(ST_Dump(ST_Intersection(segment.geom, zone.geom))) AS part
+                           FROM clip_segments AS segment
+                           JOIN clip_zones AS zone ON ST_Intersects(segment.geom, zone.geom)
+                       )
+                       WHERE ST_GeometryType(part.geom) = 'LINESTRING' AND ST_Length(part.geom) > 0
+                       GROUP BY trip_id, zone_name"""
+                )
+            finally:
+                connection.unregister("clip_input")
+            # Retain the last point so a segment spanning batches is clipped once.
+            previous_point = batch.slice(batch.num_rows - 1, 1)
+
         connection.execute(
             """CREATE TEMP TABLE aoi_times AS
                SELECT trip_id, min(aoi_start_time) AS aoi_start_time, max(aoi_end_time) AS aoi_end_time
                FROM (
-                   SELECT trip_id, aoi_start_time, aoi_end_time FROM aoi_parts
+                   SELECT trip_id, aoi_start_time, aoi_end_time FROM batch_times
                    UNION ALL
-                   SELECT point.trip_id, point.point_time, point.point_time
-                   FROM projected_points AS point
-                   CROSS JOIN aoi
-                   WHERE ST_Intersects(point.geom, aoi.geom)
+                   SELECT trip_id, aoi_start_time, aoi_end_time FROM batch_zone_km
                )
                GROUP BY trip_id"""
         )
         connection.execute(
             """CREATE TEMP TABLE zone_km AS
-               SELECT trip_id, zone_name, sum(part_length) / 1000.0 AS distance_km
-               FROM (
-                   SELECT segment.trip_id, zone.zone_name, ST_Length(part.geom) AS part_length
-                   FROM clip_segments AS segment
-                   JOIN clip_zones AS zone ON ST_Intersects(segment.geom, zone.geom)
-                   CROSS JOIN UNNEST(ST_Dump(ST_Intersection(segment.geom, zone.geom))) AS dumped(part)
-                   WHERE ST_GeometryType(part.geom) = 'LINESTRING'
-                     AND ST_Length(part.geom) > 0
-               )
+               SELECT trip_id, zone_name, sum(distance_km) AS distance_km
+               FROM batch_zone_km
                GROUP BY trip_id, zone_name"""
         )
 
@@ -452,14 +503,12 @@ def clip_tracks(points_path: Path, zones_path: Path, output_path: Path) -> int:
         )
         summary_query = f"""SELECT trips.trip_id, aoi.aoi_start_time, aoi.aoi_end_time,
                                    {zone_columns_sql}
-                            FROM (SELECT DISTINCT trip_id FROM projected_points) AS trips
+                            FROM (SELECT trip_id FROM aoi_times) AS trips
                             LEFT JOIN aoi_times AS aoi USING (trip_id)
                             LEFT JOIN zone_km AS zone USING (trip_id)
                             GROUP BY trips.trip_id, aoi.aoi_start_time, aoi.aoi_end_time
                             ORDER BY trips.trip_id"""
-        trip_count = connection.execute(
-            "SELECT count(DISTINCT trip_id) FROM projected_points"
-        ).fetchone()[0]
+        trip_count = connection.execute("SELECT count(*) FROM aoi_times").fetchone()[0]
         output_path.touch(exist_ok=False)
         try:
             connection.execute(

@@ -299,7 +299,7 @@ class VesselTripsApp(App):
                 zones_path,
                 output_path,
             )
-        except (duckdb.Error, OSError, ValueError) as error:
+        except (duckdb.Error, pa.ArrowException, OSError, ValueError) as error:
             status.update(f"Could not clip tracks: {error}")
         else:
             status.update(
@@ -461,6 +461,8 @@ class VesselTripsApp(App):
             self.query_one("#continue", Button).disabled = False
         else:
             self.set_status(f"Wrote {count} trip(s) to {output}")
+            self.analysis.close()
+            self.analysis = None
             self.update_track_summary()
         self.query_one("#reset", Button).disabled = False
         self.query_one("#quit", Button).disabled = False

@@ -176,7 +176,9 @@ def test_validation_and_missing_inputs(tmp_path, analysis):
         analysis.export(tmp_path / "out.parquet", [], float("nan"), 1)
 
 
-def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, analysis):
+@pytest.mark.parametrize("batch_size", [1, 8192])
+def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, analysis, monkeypatch, batch_size):
+    monkeypatch.setattr("vessel_trips.analysis._CLIP_BATCH_SIZE", batch_size)
     spatial = duckdb.connect()
     try:
         spatial.execute("LOAD spatial; SET geometry_always_xy=true")
@@ -216,16 +218,21 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
     finally:
         spatial.close()
 
+    inside_lon, inside_lat = track_coordinates[1]
     write_csv(tmp_path / "input.csv", [
         ["123456780", "[31] Towing", lat, lon, f"2026-01-01 00:{index * 10:02d}:00"]
         for index, (lon, lat) in enumerate(track_coordinates)
-    ] + [["123456781", "[31] Towing", 49, -120, "2026-01-01 00:00:00"]])
+    ] + [
+        ["123456781", "[31] Towing", 49, -120, "2026-01-01 00:00:00"],
+        ["123456782", "[31] Towing", inside_lat, inside_lon, "2026-01-01 00:00:00"],
+        ["123456782", "[31] Towing", inside_lat, inside_lon, "2026-01-01 00:10:00"],
+    ])
     analysis.inspect(tmp_path)
     trips_path = tmp_path / "trips.parquet"
-    assert analysis.export(trips_path, [], 60, 20000) == 2
+    assert analysis.export(trips_path, [], 60, 20000) == 3
 
     summary_path = tmp_path / "trip_zone_summary.parquet"
-    assert clip_tracks(tmp_path / "trips_points.parquet", zones_path, summary_path) == 2
+    assert clip_tracks(tmp_path / "trips_points.parquet", zones_path, summary_path) == 3
     rows = analysis.connection.execute(
         "SELECT * FROM read_parquet(?) ORDER BY trip_id", [str(summary_path)]
     ).fetchall()
@@ -242,6 +249,64 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
         0.0,
         0.0,
     )
+    assert rows[2] == (
+        "123456782_20260101_000000",
+        datetime(2026, 1, 1, 0, 0),
+        datetime(2026, 1, 1, 0, 10),
+        0.0,
+        0.0,
+    )
+    unordered = tmp_path / "unordered.parquet"
+    analysis.connection.execute(
+        "COPY (SELECT * FROM read_parquet(?) ORDER BY trip_id DESC, point_order DESC) TO ? (FORMAT PARQUET)",
+        [str(tmp_path / "trips_points.parquet"), str(unordered)],
+    )
+    with pytest.raises(ValueError, match="ordered by trip_id and point_order"):
+        clip_tracks(unordered, zones_path, tmp_path / "invalid_summary.parquet")
+    assert not (tmp_path / "invalid_summary.parquet").exists()
+
+
+def test_clip_tracks_with_complex_zone_under_memory_limit(tmp_path, monkeypatch):
+    connection = duckdb.connect()
+    try:
+        connection.execute("LOAD spatial; SET geometry_always_xy=true")
+        connection.execute(
+            """COPY (
+                   SELECT 'Zone A' AS "DESC_",
+                          ST_SetCRS(
+                              ST_Buffer(ST_Transform(ST_Point(-123, 49), 'EPSG:4326', 'EPSG:3005'),
+                                        50000, 512),
+                              'EPSG:3005'
+                          ) AS geom
+               ) TO ? (FORMAT GDAL, DRIVER 'ESRI Shapefile', SRS 'EPSG:3005')""",
+            [str(tmp_path / "zones.shp")],
+        )
+        connection.execute(
+            """COPY (
+                   SELECT 'trip_' || (i // 100)::VARCHAR AS trip_id,
+                          (i % 100)::BIGINT AS point_order,
+                          TIMESTAMP '2026-01-01' + i * INTERVAL 1 SECOND AS timestamp,
+                          -123 + (i % 100) * 0.0001 AS longitude, 49.0 AS latitude
+                   FROM range(10000) AS points(i)
+                   ORDER BY trip_id, point_order
+               ) TO ? (FORMAT PARQUET)""",
+            [str(tmp_path / "points.parquet")],
+        )
+    finally:
+        connection.close()
+
+    connect = duckdb.connect
+
+    def limited_connect():
+        result = connect()
+        result.execute("SET memory_limit='64MB'; SET max_temp_directory_size='96MB'")
+        return result
+
+    monkeypatch.setattr("vessel_trips.analysis.duckdb.connect", limited_connect)
+    output = tmp_path / "summary.parquet"
+    assert clip_tracks(tmp_path / "points.parquet", tmp_path / "zones.shp", output) == 100
+    with connect() as verify:
+        assert verify.execute("SELECT count(*) FROM read_parquet(?)", [str(output)]).fetchone()[0] == 100
 
 
 def test_directory_read_errors_are_reported(tmp_path, analysis, monkeypatch):

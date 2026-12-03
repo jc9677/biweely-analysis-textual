@@ -83,6 +83,7 @@ async def test_tui_inspect_continue_and_save(tmp_path):
         assert backup.read_bytes() == b"older backup"
         assert output.with_name(f"{backup.stem}.1.bak").read_bytes() == b"previous trips"
         assert "Wrote 2 trip" in str(app.query_one("#status", Static).render())
+        assert app.analysis is None
         await pilot.click("#reset")
         assert not app.query_one("#inspect", Button).disabled
 
