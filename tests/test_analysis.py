@@ -215,6 +215,19 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
             ).fetchone()
             for offset in (-1000, 1000, 3000, 5000, 1000, -1000)
         ]
+        simple_track = [
+            spatial.execute(
+                """SELECT ST_X(geographic), ST_Y(geographic)
+                   FROM (
+                       SELECT ST_Transform(
+                           ST_SetCRS(ST_Point(?, ?), 'EPSG:3005'),
+                           'EPSG:4326'
+                       ) AS geographic
+                   )""",
+                [x0 + offset, y0],
+            ).fetchone()
+            for offset in (200, 600, 1000, 1400)
+        ]
     finally:
         spatial.close()
 
@@ -226,13 +239,17 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
         ["123456781", "[31] Towing", 49, -120, "2026-01-01 00:00:00"],
         ["123456782", "[31] Towing", inside_lat, inside_lon, "2026-01-01 00:00:00"],
         ["123456782", "[31] Towing", inside_lat, inside_lon, "2026-01-01 00:10:00"],
+        *[
+            ["123456783", "[31] Towing", lat, lon, f"2026-01-01 00:{index * 10:02d}:00"]
+            for index, (lon, lat) in enumerate(simple_track)
+        ],
     ])
     analysis.inspect(tmp_path)
     trips_path = tmp_path / "trips.parquet"
-    assert analysis.export(trips_path, [], 60, 20000) == 3
+    assert analysis.export(trips_path, [], 60, 20000) == 4
 
     summary_path = tmp_path / "trip_zone_summary.parquet"
-    assert clip_tracks(tmp_path / "trips_points.parquet", zones_path, summary_path) == 3
+    assert clip_tracks(tmp_path / "trips_points.parquet", zones_path, summary_path) == 4
     rows = analysis.connection.execute(
         "SELECT * FROM read_parquet(?) ORDER BY trip_id", [str(summary_path)]
     ).fetchall()
@@ -262,7 +279,7 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
            ORDER BY trip_id, zone""",
         [str(tmp_path / "trip_zone_tracks.parquet")],
     ).fetchall()
-    assert len(processed_rows) == 2
+    assert len(processed_rows) == 3
     assert processed_rows[0][:5] == (
         "123456780_20260101_000000",
         "Zone A",
@@ -270,7 +287,7 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
         datetime(2026, 1, 1, 0, 5),
         datetime(2026, 1, 1, 0, 45),
     )
-    assert processed_rows[0][5].startswith(("LINESTRING", "MULTILINESTRING", "GEOMETRYCOLLECTION"))
+    assert processed_rows[0][5].startswith(("LINESTRING", "MULTILINESTRING"))
     assert processed_rows[1][:5] == (
         "123456780_20260101_000000",
         "Zone B",
@@ -278,7 +295,21 @@ def test_clip_tracks_interpolates_aoi_times_and_sums_zone_distance(tmp_path, ana
         datetime(2026, 1, 1, 0, 5),
         datetime(2026, 1, 1, 0, 45),
     )
-    assert processed_rows[1][5].startswith(("LINESTRING", "MULTILINESTRING", "GEOMETRYCOLLECTION"))
+    assert processed_rows[1][5].startswith(("LINESTRING", "MULTILINESTRING"))
+    line_rows = analysis.connection.execute(
+        """SELECT ST_GeometryType(geometry), ST_NumPoints(geometry)
+           FROM read_parquet(?)
+           WHERE trip_id = '123456780_20260101_000000'
+           ORDER BY zone""",
+        [str(tmp_path / "trip_zone_tracks.parquet")],
+    ).fetchall()
+    assert all(num_points > 2 for _, num_points in line_rows)
+    assert analysis.connection.execute(
+        """SELECT ST_GeometryType(geometry), ST_NumPoints(geometry)
+           FROM read_parquet(?)
+           WHERE trip_id = '123456783_20260101_000000'""",
+        [str(tmp_path / "trip_zone_tracks.parquet")],
+    ).fetchone() == ("LINESTRING", 4)
     unordered = tmp_path / "unordered.parquet"
     analysis.connection.execute(
         "COPY (SELECT * FROM read_parquet(?) ORDER BY trip_id DESC, point_order DESC) TO ? (FORMAT PARQUET)",

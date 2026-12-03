@@ -476,7 +476,10 @@ def clip_tracks(
                                       ST_Distance(start_geom, ST_StartPoint(part.geom)),
                                       ST_Distance(start_geom, ST_EndPoint(part.geom))
                                   ) / segment_length),
-                              ST_Union_Agg(part.geom)
+                              ST_LineMerge(
+                                  ST_Collect(list(part.geom ORDER BY start_time)),
+                                  true
+                              )
                        FROM (
                            SELECT segment.trip_id, zone.zone_name, segment.start_time, segment.end_time,
                                   segment.start_geom, segment.segment_length,
@@ -505,7 +508,10 @@ def clip_tracks(
         connection.execute(
             """CREATE TEMP TABLE zone_km AS
                SELECT trip_id, zone_name, sum(distance_km) AS distance_km,
-                      ST_Union_Agg(geometry) AS geometry
+                      ST_LineMerge(
+                          ST_Collect(list(geometry ORDER BY aoi_start_time)),
+                          true
+                      ) AS geometry
                FROM batch_zone_km
                GROUP BY trip_id, zone_name"""
         )
